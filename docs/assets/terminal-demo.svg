@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 430" width="880" height="430" role="img" aria-label="piism terminal scan and join-safe mask demo">
+  <defs>
+    <linearGradient id="winBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="accentBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="50%" stop-color="#6366f1"/>
+      <stop offset="100%" stop-color="#10b981"/>
+    </linearGradient>
+    <style>
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; }
+      .title { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; font-size: 12.5px; font-weight: 600; fill: #94a3b8; }
+      .pill { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; font-size: 11.5px; font-weight: 600; }
+    </style>
+  </defs>
+
+  <!-- Window Frame -->
+  <rect x="2" y="2" width="876" height="426" rx="14" fill="url(#winBg)" stroke="#1e293b" stroke-width="2"/>
+  <rect x="2" y="2" width="876" height="3" rx="1.5" fill="url(#accentBar)"/>
+
+  <!-- Title Bar -->
+  <rect x="2" y="5" width="876" height="34" fill="#0f172a"/>
+  <circle cx="24" cy="22" r="5.5" fill="#ef4444"/>
+  <circle cx="42" cy="22" r="5.5" fill="#f59e0b"/>
+  <circle cx="60" cy="22" r="5.5" fill="#10b981"/>
+  <text x="440" y="26" text-anchor="middle" class="title">piism — Streaming GDPR / PCI-DSS Scanner &amp; Join-Safe Masker (Go · 3.2 MB Static Binary)</text>
+
+  <!-- Step 1: piism scan -->
+  <text x="24" y="68" class="mono" fill="#38bdf8">$ piism scan examples/</text>
+  <text x="24" y="92" class="mono" fill="#f87171" font-weight="700">[LEAK DETECTED] piism found 10 issue(s) across 3 file(s) (8 rows, 3 workers in 2ms)</text>
+
+  <!-- Table Header -->
+  <text x="24" y="118" class="mono" fill="#64748b">FILE               ROW  COLUMN                 RULE    CATEGORY   SAFE PREVIEW</text>
+  <line x1="24" y1="126" x2="854" y2="126" stroke="#1e293b" stroke-width="1"/>
+
+  <!-- Table Rows -->
+  <text x="24" y="146" class="mono" fill="#e2e8f0">transactions.csv   2    customer_email         <tspan fill="#fbbf24">PII003</tspan>  <tspan fill="#38bdf8">PII</tspan>        <tspan fill="#f87171">ahm****com</tspan></text>
+  <text x="24" y="166" class="mono" fill="#e2e8f0">transactions.csv   2    swift_notes            <tspan fill="#fbbf24">PII002</tspan>  <tspan fill="#c084fc">FINANCIAL</tspan>  <tspan fill="#f87171">EG3****002</tspan>  <tspan fill="#64748b">(IBAN MOD-97)</tspan></text>
+  <text x="24" y="186" class="mono" fill="#e2e8f0">transactions.csv   4    swift_notes            <tspan fill="#fbbf24">PII001</tspan>  <tspan fill="#c084fc">FINANCIAL</tspan>  <tspan fill="#f87171">453****366</tspan>  <tspan fill="#64748b">(Luhn valid)</tspan></text>
+  <text x="24" y="206" class="mono" fill="#e2e8f0">events.jsonl       1    customer.billing.iban  <tspan fill="#fbbf24">PII002</tspan>  <tspan fill="#c084fc">FINANCIAL</tspan>  <tspan fill="#f87171">DE8**** 00</tspan>  <tspan fill="#64748b">(nested JSON)</tspan></text>
+  <text x="24" y="226" class="mono" fill="#e2e8f0">app.log            2    line                   <tspan fill="#fbbf24">PII008</tspan>  <tspan fill="#fb7185">SECRET</tspan>     <tspan fill="#f87171">sk_****zT6</tspan>  <tspan fill="#64748b">(high entropy)</tspan></text>
+
+  <!-- Step 2: piism mask -->
+  <line x1="24" y1="246" x2="854" y2="246" stroke="#1e293b" stroke-dasharray="4 4"/>
+  <text x="24" y="272" class="mono" fill="#38bdf8">$ PIISM_SALT="$STAGING_KEY" piism mask --mode hmac -o safe.csv examples/transactions.csv</text>
+  <text x="24" y="294" class="mono" fill="#94a3b8">[MASKED] mode=hmac format=csv rows=3 tokens_masked=6 duration=2ms</text>
+
+  <!-- Diff Preview Box -->
+  <rect x="24" y="306" width="832" height="54" rx="8" fill="#0f172a" stroke="#1e293b"/>
+  <text x="38" y="327" class="mono" fill="#f87171">- TX-1003, sara@fintech.de, "Card 4532-0151-1283-0366 phone 01012345678 NID 30105150101234"</text>
+  <text x="38" y="348" class="mono" fill="#34d399">+ TX-1003, u_99693be08f@anon.invalid, "Card CARD_8ecd50c5b68f phone PHONE_bdcabebfced0 NID NID_e63e06f896d1"</text>
+
+  <!-- Step 3: Re-scan OK -->
+  <text x="24" y="388" class="mono" fill="#38bdf8">$ piism scan safe.csv</text>
+  <text x="215" y="388" class="mono" fill="#34d399" font-weight="700">[OK] piism: 0 leaks found (1 file, 3 rows in 1ms) · exit 0</text>
+
+  <!-- Bottom Feature Pills -->
+  <rect x="24" y="399" width="155" height="20" rx="10" fill="#1e293b"/>
+  <text x="101" y="413" text-anchor="middle" class="pill" fill="#38bdf8">14 Math-Validated Rules</text>
+
+  <rect x="190" y="399" width="160" height="20" rx="10" fill="#1e293b"/>
+  <text x="270" y="413" text-anchor="middle" class="pill" fill="#34d399">JOINs Preserved (HMAC)</text>
+
+  <rect x="361" y="399" width="150" height="20" rx="10" fill="#1e293b"/>
+  <text x="436" y="413" text-anchor="middle" class="pill" fill="#a78bfa">0 External Dependencies</text>
+
+  <rect x="522" y="399" width="160" height="20" rx="10" fill="#1e293b"/>
+  <text x="602" y="413" text-anchor="middle" class="pill" fill="#fbbf24">38K+ rows/sec · O(1) RAM</text>
+
+  <rect x="693" y="399" width="163" height="20" rx="10" fill="#1e293b"/>
+  <text x="774" y="413" text-anchor="middle" class="pill" fill="#f472b6">SARIF 2.1.0 + .gz Native</text>
+</svg>

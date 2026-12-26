@@ -104,10 +104,12 @@ func normalizeForJoin(ruleID string, val string) string {
 	switch ruleID {
 	case "PII003": // Email: case-insensitive
 		return strings.ToLower(trimmed)
-	case "PII001", "PII002", "PII005": // Card, IBAN, Phone: strip spaces and hyphens
+	case "PII001", "PII002", "PII005", "PII009": // Card, IBAN, Phone, UK NINO: strip spaces and hyphens
 		s := strings.ReplaceAll(trimmed, " ", "")
 		s = strings.ReplaceAll(s, "-", "")
 		return strings.ToUpper(s)
+	case "PII011": // SWIFT/BIC: uppercase
+		return strings.ToUpper(trimmed)
 	default:
 		return trimmed
 	}
@@ -137,6 +139,16 @@ func formatPreservingToken(ruleID string, hex12 string) string {
 		return "NID_" + hex12
 	case "PII005":
 		return "PHONE_" + hex12
+	case "PII009":
+		return "NINO_" + hex12
+	case "PII010":
+		return "SSN_" + hex12
+	case "PII011":
+		return "BIC_" + hex12
+	case "PII013":
+		return "DBURI_" + hex12
+	case "PII014":
+		return "IP_" + hex12
 	default:
 		return "SECRET_" + hex12
 	}

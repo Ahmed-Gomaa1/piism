@@ -44,8 +44,13 @@ type Engine struct {
 	rules []Rule
 }
 
-// DefaultEngine constructs the built-in PII & Secret detection engine (8 high-precision rules).
+// DefaultEngine constructs the built-in PII & Secret detection engine (14 high-precision rules).
 func DefaultEngine() *Engine {
+	return NewEngine(nil, nil)
+}
+
+// NewEngine constructs the detection engine with optional rule allow-list (onlyIDs) or deny-list (excludeIDs).
+func NewEngine(onlyIDs []string, excludeIDs []string) *Engine {
 	rules := []Rule{
 		{
 			ID:         "PII001",
@@ -133,14 +138,96 @@ func DefaultEngine() *Engine {
 			Category:   CategorySecret,
 			Confidence: "high",
 			Priority:   92,
-			// Stripe live keys, GitHub PATs, Google API keys, OpenAI-style sk- keys.
+			// Stripe live keys, GitHub PATs, Google API keys.
 			Pattern: regexp.MustCompile(`\b(?:sk_live_[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AIza[0-9A-Za-z\-_]{35})\b`),
 			Validate: func(m string) bool {
 				return IsLikelyRealSecret(m, 3.5)
 			},
 		},
+		{
+			ID:         "PII009",
+			Name:       "uk-national-insurance",
+			Category:   CategoryPII,
+			Confidence: "high",
+			Priority:   86,
+			Pattern:    regexp.MustCompile(`\b[A-Z]{2}[ -]?\d{2}[ -]?\d{2}[ -]?\d{2}[ -]?[A-D]\b`),
+			Validate:   IsValidUKNINO,
+		},
+		{
+			ID:         "PII010",
+			Name:       "us-ssn",
+			Category:   CategoryPII,
+			Confidence: "high",
+			Priority:   86,
+			Pattern:    regexp.MustCompile(`\b\d{3}-\d{2}-\d{4}\b`),
+			Validate:   IsValidUSSSN,
+		},
+		{
+			ID:         "PII011",
+			Name:       "swift-bic-code",
+			Category:   CategoryFinancial,
+			Confidence: "medium",
+			Priority:   75,
+			Pattern:    regexp.MustCompile(`\b[A-Z]{4}[A-Z]{2}[A-Z2-9][A-NP-Z0-9](?:[A-Z0-9]{3})?\b`),
+			Validate:   IsValidSWIFTBIC,
+		},
+		{
+			ID:         "PII012",
+			Name:       "private-key-block",
+			Category:   CategorySecret,
+			Confidence: "high",
+			Priority:   100,
+			Pattern:    regexp.MustCompile(`-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----`),
+			Validate:   nil,
+		},
+		{
+			ID:         "PII013",
+			Name:       "db-connection-uri",
+			Category:   CategorySecret,
+			Confidence: "high",
+			Priority:   99, // Higher than email so user:pass@host isn't split by PII003
+			Pattern:    regexp.MustCompile(`\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|sqlserver|mssql|amqp|amqps)://[^:\s/"']+:[^@\s/"']+@[^\s"'<>]+`),
+			Validate:   IsLikelyDBSecretURI,
+		},
+		{
+			ID:         "PII014",
+			Name:       "public-ipv4",
+			Category:   CategoryPII,
+			Confidence: "medium",
+			Priority:   55,
+			Pattern:    regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`),
+			Validate:   IsPublicIPv4,
+		},
 	}
-	return &Engine{rules: rules}
+
+	onlySet := toUpperSet(onlyIDs)
+	excludeSet := toUpperSet(excludeIDs)
+	if len(onlySet) == 0 && len(excludeSet) == 0 {
+		return &Engine{rules: rules}
+	}
+
+	filtered := make([]Rule, 0, len(rules))
+	for _, r := range rules {
+		if len(onlySet) > 0 && !onlySet[r.ID] {
+			continue
+		}
+		if excludeSet[r.ID] {
+			continue
+		}
+		filtered = append(filtered, r)
+	}
+	return &Engine{rules: filtered}
+}
+
+func toUpperSet(items []string) map[string]bool {
+	set := make(map[string]bool)
+	for _, item := range items {
+		clean := strings.ToUpper(strings.TrimSpace(item))
+		if clean != "" {
+			set[clean] = true
+		}
+	}
+	return set
 }
 
 // Rules returns a read-only copy of registered rules (useful for `piism rules` CLI output).

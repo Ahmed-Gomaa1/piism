@@ -2,6 +2,8 @@ package detector
 
 import (
 	"math"
+	"net"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -223,4 +225,171 @@ func IsLikelyRealSecret(token string, minEntropy float64) bool {
 		return false
 	}
 	return ShannonEntropy(token) >= minEntropy
+}
+
+// IsValidUKNINO validates a UK National Insurance Number (HMRC specification):
+// 2 letters + 6 digits + 1 suffix letter (A, B, C, or D), optional spaces.
+func IsValidUKNINO(raw string) bool {
+	s := strings.ToUpper(strings.ReplaceAll(strings.ReplaceAll(raw, " ", ""), "-", ""))
+	if len(s) != 9 {
+		return false
+	}
+	// Suffix must be A, B, C, or D
+	suffix := s[8]
+	if suffix != 'A' && suffix != 'B' && suffix != 'C' && suffix != 'D' {
+		return false
+	}
+	// Digits 2..7 must be numeric
+	for i := 2; i < 8; i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	first, second := s[0], s[1]
+	// Forbidden first letters: D, F, I, Q, U, V
+	if strings.ContainsRune("DFIQUV", rune(first)) || first < 'A' || first > 'Z' {
+		return false
+	}
+	// Forbidden second letters: D, F, I, O, Q, U, V
+	if strings.ContainsRune("DFIOQUV", rune(second)) || second < 'A' || second > 'Z' {
+		return false
+	}
+	// Forbidden two-letter HMRC prefixes
+	prefix := s[:2]
+	switch prefix {
+	case "BG", "GB", "NK", "KN", "TN", "NT", "ZZ":
+		return false
+	}
+	return true
+}
+
+// IsValidUSSSN validates a hyphenated US Social Security Number (AAA-GG-SSSS)
+// against official Social Security Administration allocation rules.
+func IsValidUSSSN(raw string) bool {
+	parts := strings.Split(raw, "-")
+	if len(parts) != 3 || len(parts[0]) != 3 || len(parts[1]) != 2 || len(parts[2]) != 4 {
+		return false
+	}
+	area, err1 := strconv.Atoi(parts[0])
+	group, err2 := strconv.Atoi(parts[1])
+	serial, err3 := strconv.Atoi(parts[2])
+	if err1 != nil || err2 != nil || err3 != nil {
+		return false
+	}
+	// SSA never assigns area 000, 666, or 900-999; group 00; or serial 0000.
+	if area == 0 || area == 666 || area >= 900 {
+		return false
+	}
+	if group == 0 || serial == 0 {
+		return false
+	}
+	// Reject well-known advertising/dummy SSNs (e.g. 123-45-6789)
+	if raw == "123-45-6789" {
+		return false
+	}
+	return true
+}
+
+// swiftCountries holds valid ISO 3166-1 alpha-2 country codes used in SWIFT/BIC codes.
+var swiftCountries = map[string]bool{
+	"EG": true, "SA": true, "AE": true, "KW": true, "QA": true, "BH": true, "JO": true, "LB": true,
+	"DE": true, "GB": true, "FR": true, "NL": true, "ES": true, "IT": true, "CH": true, "IE": true,
+	"BE": true, "AT": true, "SE": true, "PL": true, "PT": true, "LU": true, "DK": true, "NO": true,
+	"FI": true, "US": true, "CA": true, "SG": true, "HK": true, "JP": true, "AU": true,
+}
+
+// IsValidSWIFTBIC validates an 8- or 11-character ISO 9362 SWIFT/BIC banking code.
+// To prevent false positives on plain English words, 8-char codes require a digit in the location
+// code, while 11-char codes require a valid branch suffix (e.g. XXX or alphanumeric branch).
+func IsValidSWIFTBIC(raw string) bool {
+	s := strings.ToUpper(strings.TrimSpace(raw))
+	if len(s) != 8 && len(s) != 11 {
+		return false
+	}
+	// Positions 0..3: bank code (letters only)
+	for i := 0; i < 4; i++ {
+		if s[i] < 'A' || s[i] > 'Z' {
+			return false
+		}
+	}
+	// Positions 4..5: valid ISO country code
+	if !swiftCountries[s[4:6]] {
+		return false
+	}
+	// Positions 6..7: location code (alphanumeric, first char cannot be 0 or 1)
+	if s[6] == '0' || s[6] == '1' {
+		return false
+	}
+	hasDigit := false
+	for i := 6; i < len(s); i++ {
+		c := s[i]
+		isAlpha := c >= 'A' && c <= 'Z'
+		isNum := c >= '0' && c <= '9'
+		if !isAlpha && !isNum {
+			return false
+		}
+		if isNum {
+			hasDigit = true
+		}
+	}
+	if len(s) == 8 {
+		return hasDigit
+	}
+	// 11-char BIC: accept if it ends with standard primary office "XXX" or contains a digit.
+	return strings.HasSuffix(s, "XXX") || hasDigit
+}
+
+// IsLikelyDBSecretURI checks that a database connection URI contains a real-looking password
+// rather than an obvious placeholder like "password" or "${DB_PASS}".
+func IsLikelyDBSecretURI(raw string) bool {
+	schemeIdx := strings.Index(raw, "://")
+	if schemeIdx < 0 {
+		return false
+	}
+	rest := raw[schemeIdx+3:]
+	atIdx := strings.Index(rest, "@")
+	if atIdx < 0 {
+		return false
+	}
+	creds := rest[:atIdx]
+	colonIdx := strings.Index(creds, ":")
+	if colonIdx < 0 {
+		return false
+	}
+	pass := strings.ToLower(creds[colonIdx+1:])
+	if len(pass) < 3 {
+		return false
+	}
+	for _, dummy := range []string{"password", "passwd", "changeme", "secret", "example", "your_pass", "xxxx", "${"} {
+		if strings.Contains(pass, dummy) {
+			return false
+		}
+	}
+	return true
+}
+
+// IsPublicIPv4 returns true only for valid public IPv4 addresses (considered PII under GDPR),
+// skipping private LANs (10.x, 172.16.x, 192.168.x), loopback (127.x), and link-local IPs.
+func IsPublicIPv4(raw string) bool {
+	ip := net.ParseIP(raw)
+	if ip == nil {
+		return false
+	}
+	v4 := ip.To4()
+	if v4 == nil {
+		return false
+	}
+	if v4.IsLoopback() || v4.IsPrivate() || v4.IsLinkLocalUnicast() || v4.IsLinkLocalMulticast() || v4.IsMulticast() || v4.IsUnspecified() {
+		return false
+	}
+	// Reject broadcast (255.255.255.255) and RFC 5737 documentation/test ranges (192.0.2.x, 198.51.100.x, 203.0.113.x).
+	if v4[0] == 255 || v4[0] == 0 {
+		return false
+	}
+	if (v4[0] == 192 && v4[1] == 0 && v4[2] == 2) ||
+		(v4[0] == 198 && v4[1] == 51 && v4[2] == 100) ||
+		(v4[0] == 203 && v4[1] == 0 && v4[2] == 113) {
+		return false
+	}
+	return true
 }

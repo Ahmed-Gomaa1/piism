@@ -18,7 +18,7 @@ import (
 	"github.com/Ahmed-Gomaa1/piism/internal/report"
 )
 
-const version = "0.1.0"
+const version = "0.2.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -77,6 +77,8 @@ func runScan(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer)
 	jsonOut := fsFlags.Bool("json", false, "Output machine-readable JSON report")
 	sarifOut := fsFlags.Bool("sarif", false, "Output SARIF 2.1.0 report for GitHub Code Scanning")
 	workers := fsFlags.Int("workers", 0, "Number of concurrent worker goroutines (0 = NumCPU)")
+	onlyFlag := fsFlags.String("only", "", "Comma-separated rule IDs to run (e.g. PII001,PII002)")
+	excludeFlag := fsFlags.String("exclude", "", "Comma-separated rule IDs to skip (e.g. PII014)")
 	showValues := fsFlags.Bool("show-values", false, "Show raw unmasked values (WARNING: unsafe for CI logs)")
 
 	if err := fsFlags.Parse(args); err != nil {
@@ -89,7 +91,7 @@ func runScan(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer)
 		return 2
 	}
 
-	eng := detector.DefaultEngine()
+	eng := detector.NewEngine(splitCSVFlag(*onlyFlag), splitCSVFlag(*excludeFlag))
 	opts := engine.Options{
 		Format:     *formatFlag,
 		ShowValues: *showValues,
@@ -159,6 +161,8 @@ func runMask(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer)
 	outPath := fsFlags.String("o", "", "Output file path (defaults to stdout for Unix piping)")
 	saltEnv := fsFlags.String("salt-env", "PIISM_SALT", "Environment variable holding the secret HMAC salt")
 	saltFlag := fsFlags.String("salt", "", "Inline HMAC salt (prefer --salt-env so secrets stay out of shell history)")
+	onlyFlag := fsFlags.String("only", "", "Comma-separated rule IDs to mask (e.g. PII001,PII003)")
+	excludeFlag := fsFlags.String("exclude", "", "Comma-separated rule IDs to skip (e.g. PII014)")
 
 	if err := fsFlags.Parse(args); err != nil {
 		return 2
@@ -175,7 +179,7 @@ func runMask(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer)
 		salt = os.Getenv(*saltEnv)
 	}
 
-	eng := detector.DefaultEngine()
+	eng := detector.NewEngine(splitCSVFlag(*onlyFlag), splitCSVFlag(*excludeFlag))
 	m, err := masker.New(eng, masker.Mode(strings.ToLower(*modeFlag)), salt)
 	if err != nil {
 		fmt.Fprintf(stderr, "Error: %v\n", err)
@@ -245,4 +249,11 @@ func runMask(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer)
 	fmt.Fprintf(stderr, "[MASKED] mode=%s format=%s rows=%d tokens_masked=%d duration=%dms\n",
 		*modeFlag, resolvedFormat, stats.RowsProcessed, stats.TokensMasked, time.Since(start).Milliseconds())
 	return 0
+}
+
+func splitCSVFlag(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	return strings.Split(raw, ",")
 }

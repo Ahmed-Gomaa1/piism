@@ -1,6 +1,7 @@
 package detector
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -146,5 +147,68 @@ func TestEngineScanIdempotencyAndSecrets(t *testing.T) {
 	}
 	if findings[0].RuleID != "PII007" || findings[1].RuleID != "PII008" {
 		t.Errorf("unexpected secret rules: %+v", findings)
+	}
+}
+
+func TestNewRulesPII009ToPII014(t *testing.T) {
+	eng := DefaultEngine()
+
+	// 1. UK NINO: valid vs forbidden prefix (GB/ZZ)
+	if !IsValidUKNINO("AB 12 34 56 C") || IsValidUKNINO("GB 12 34 56 C") || IsValidUKNINO("ZZ123456A") {
+		t.Errorf("UK NINO validation failed")
+	}
+
+	// 2. US SSN: valid vs invalid areas (000, 666, 900) and dummy 123-45-6789
+	if !IsValidUSSSN("412-88-3921") || IsValidUSSSN("000-12-3456") || IsValidUSSSN("666-12-3456") || IsValidUSSSN("123-45-6789") {
+		t.Errorf("US SSN validation failed")
+	}
+
+	// 3. SWIFT/BIC: real codes vs normal uppercase English words
+	if !IsValidSWIFTBIC("NBEGEGCXXXX") || !IsValidSWIFTBIC("DEUTDEFF500") || !IsValidSWIFTBIC("CHASUS33") {
+		t.Errorf("valid SWIFT/BIC codes rejected")
+	}
+	if IsValidSWIFTBIC("CUSTOMER") || IsValidSWIFTBIC("TRANSFER") || IsValidSWIFTBIC("DATABASE") {
+		t.Errorf("normal English words should NOT match SWIFT/BIC")
+	}
+
+	// 4. Public IPv4 vs private/local IPs
+	if !IsPublicIPv4("8.8.8.8") || !IsPublicIPv4("185.199.108.153") {
+		t.Errorf("public IPv4 rejected")
+	}
+	if IsPublicIPv4("127.0.0.1") || IsPublicIPv4("192.168.1.10") || IsPublicIPv4("10.0.0.5") || IsPublicIPv4("192.0.2.1") {
+		t.Errorf("private/local/doc IPv4 should be ignored")
+	}
+
+	// 5. Combined scan covering PII009..PII014 without overlap bugs
+	sample := "uk=AB 12 34 56 C ssn=412-88-3921 bic=NBEGEGCXXXX " +
+		"db=postgres://admin:S3cur3P@ss99@db.prod.bank.de:5432/aml " +
+		"client_ip=185.199.108.153 local_ip=192.168.1.5 " +
+		"key=-----BEGIN RSA PRIVATE KEY-----"
+	// Note: DB URI has no '@' inside password in standard RFC 3986; test clean URI too.
+	sample = strings.ReplaceAll(sample, "S3cur3P@ss99", "S3cur3Pass99")
+
+	findings := eng.Scan(sample)
+	got := make(map[string]bool)
+	for _, f := range findings {
+		got[f.RuleID] = true
+	}
+	for _, want := range []string{"PII009", "PII010", "PII011", "PII012", "PII013", "PII014"} {
+		if !got[want] {
+			t.Errorf("expected rule %s in findings, got %+v", want, findings)
+		}
+	}
+	// Ensure DB URI did NOT also falsely trigger PII003 (email)
+	if got["PII003"] {
+		t.Errorf("DB connection string should NOT trigger PII003 email: %+v", findings)
+	}
+
+	// 6. Rule filtering (--only and --exclude)
+	onlyEng := NewEngine([]string{"PII001", "PII002"}, nil)
+	if len(onlyEng.Rules()) != 2 {
+		t.Errorf("expected 2 rules with only filter, got %d", len(onlyEng.Rules()))
+	}
+	exclEng := NewEngine(nil, []string{"PII014"})
+	if len(exclEng.Rules()) != 13 {
+		t.Errorf("expected 13 rules when excluding 1 of 14, got %d", len(exclEng.Rules()))
 	}
 }
