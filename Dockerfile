@@ -1,9 +1,10 @@
 # syntax=docker/dockerfile:1
 
 # Stage 1: Build a static, stripped Linux binary with zero CGO dependencies.
-FROM golang:1.24-alpine AS builder
+FROM golang:1.26-alpine AS builder
 WORKDIR /src
-COPY go.mod ./
+COPY go.mod go.sum ./
+RUN go mod download
 COPY cmd/ ./cmd/
 COPY internal/ ./internal/
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/piism ./cmd/piism

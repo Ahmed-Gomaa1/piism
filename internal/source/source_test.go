@@ -1,0 +1,239 @@
+package source
+
+import (
+	"context"
+	"encoding/binary"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func TestRemoteS3SigV4GCSAzureAndErrors(t *testing.T) {
+	var seenS3Auth, seenS3Token, seenGCSAuth, seenAzureQuery string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/mybucket/exports/users.csv"):
+			seenS3Auth = r.Header.Get("Authorization")
+			seenS3Token = r.Header.Get("X-Amz-Security-Token")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("id,email\n1,s3user@bank.de\n"))
+		case strings.HasPrefix(r.URL.Path, "/storage/v1/b/gcsbucket/o/"):
+			seenGCSAuth = r.Header.Get("Authorization")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"email":"gcsuser@bank.eg"}` + "\n"))
+		case strings.HasPrefix(r.URL.Path, "/mycontainer/data.log"):
+			seenAzureQuery = r.URL.RawQuery
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ERROR key=sk_live_9fK2mQp8xL4vN7wR3zT6\n"))
+		case strings.HasPrefix(r.URL.Path, "/forbidden"):
+			w.WriteHeader(http.StatusForbidden)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+
+	// 1. S3 with SigV4 signing + session token
+	t.Setenv("AWS_ENDPOINT_URL", srv.URL)
+	t.Setenv("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7TESTKEY")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYTESTSECRET")
+	t.Setenv("AWS_SESSION_TOKEN", "session-tok-123")
+	t.Setenv("AWS_REGION", "eu-central-1")
+
+	rc, name, err := OpenRemote(ctx, "s3://mybucket/exports/users.csv")
+	if err != nil {
+		t.Fatalf("OpenRemote S3 failed: %v", err)
+	}
+	body, _ := io.ReadAll(rc)
+	_ = rc.Close()
+	if !strings.Contains(string(body), "s3user@bank.de") || name != "exports/users.csv" {
+		t.Errorf("unexpected S3 body=%q name=%q", string(body), name)
+	}
+	if !strings.HasPrefix(seenS3Auth, "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7TESTKEY/") || !strings.Contains(seenS3Auth, "/eu-central-1/s3/aws4_request") {
+		t.Errorf("invalid AWS SigV4 Authorization header: %q", seenS3Auth)
+	}
+	if seenS3Token != "session-tok-123" {
+		t.Errorf("expected X-Amz-Security-Token header, got %q", seenS3Token)
+	}
+
+	// 2. GCS with Bearer token
+	t.Setenv("GCS_ENDPOINT_URL", srv.URL)
+	t.Setenv("GOOGLE_OAUTH_ACCESS_TOKEN", "ya29.test-gcp-token")
+	rc, _, err = OpenRemote(ctx, "gs://gcsbucket/folder/events.jsonl")
+	if err != nil {
+		t.Fatalf("OpenRemote GCS failed: %v", err)
+	}
+	body, _ = io.ReadAll(rc)
+	_ = rc.Close()
+	if !strings.Contains(string(body), "gcsuser@bank.eg") || seenGCSAuth != "Bearer ya29.test-gcp-token" {
+		t.Errorf("GCS test failed: body=%q auth=%q", string(body), seenGCSAuth)
+	}
+
+	// 3. Azure Blob with SAS token
+	t.Setenv("AZURE_BLOB_ENDPOINT_URL", srv.URL)
+	t.Setenv("AZURE_STORAGE_SAS_TOKEN", "sv=2024-01-01&sig=test123")
+	rc, _, err = OpenRemote(ctx, "az://myaccount/mycontainer/data.log")
+	if err != nil {
+		t.Fatalf("OpenRemote Azure failed: %v", err)
+	}
+	body, _ = io.ReadAll(rc)
+	_ = rc.Close()
+	if !strings.Contains(string(body), "sk_live_") || !strings.Contains(seenAzureQuery, "sig=test123") {
+		t.Errorf("Azure test failed: body=%q query=%q", string(body), seenAzureQuery)
+	}
+
+	// 4. HTTP 403 error propagation
+	if _, _, err := OpenRemote(ctx, srv.URL+"/forbidden"); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Errorf("expected HTTP 403 error, got %v", err)
+	}
+}
+
+func TestPostgresSecurityHelpers(t *testing.T) {
+	safe, err := enforceReadOnlyPostgresURI("postgres://user:pass@localhost:5432/prod?sslmode=disable")
+	if err != nil {
+		t.Fatalf("enforceReadOnly failed: %v", err)
+	}
+	if !strings.Contains(safe, "default_transaction_read_only=on") {
+		t.Errorf("expected read-only transaction enforcement, got %q", safe)
+	}
+
+	// SQL injection attempt inside table name must be safely double-quoted
+	quoted := QuotePGIdentifier(`public.users"; DROP TABLE users; --`)
+	if quoted != `"public"."users""; DROP TABLE users; --"` {
+		t.Errorf("unexpected quoted identifier: %q", quoted)
+	}
+}
+
+// TestSamplePostgresWireProtocol spins up a minimal PostgreSQL v3 TCP wire server in-process
+// to prove SamplePostgres() executes real SQL queries over lib/pq and parses returned rows!
+func TestSamplePostgresWireProtocol(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen failed: %v", err)
+	}
+	defer ln.Close()
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go handleMockPGConn(conn)
+		}
+	}()
+
+	uri := "postgres://ro_user@127.0.0.1:" + strings.Split(ln.Addr().String(), ":")[1] + "/bank?sslmode=disable"
+	samples, err := SamplePostgres(context.Background(), uri, []string{"public.customers"}, 2)
+	if err != nil {
+		t.Fatalf("SamplePostgres against wire mock failed: %v", err)
+	}
+	if len(samples) != 1 || samples[0].TableLabel != "postgres:public.customers" {
+		t.Fatalf("unexpected samples: %+v", samples)
+	}
+	if len(samples[0].Records) != 2 {
+		t.Fatalf("expected 2 sampled rows, got %d", len(samples[0].Records))
+	}
+	if samples[0].Records[0].Fields[1].Column != "email" || samples[0].Records[0].Fields[1].Value != "pguser@nbk.com" {
+		t.Errorf("unexpected row 0: %+v", samples[0].Records[0])
+	}
+}
+
+// Minimal PostgreSQL v3 wire protocol responder supporting lib/pq Ping + simple SELECT query.
+func handleMockPGConn(c net.Conn) {
+	defer c.Close()
+	// Read startup packet length + payload
+	lenBuf := make([]byte, 4)
+	if _, err := io.ReadFull(c, lenBuf); err != nil {
+		return
+	}
+	msgLen := int(binary.BigEndian.Uint32(lenBuf))
+	if msgLen < 4 || msgLen > 65536 {
+		return
+	}
+	payload := make([]byte, msgLen-4)
+	if _, err := io.ReadFull(c, payload); err != nil {
+		return
+	}
+
+	// Send AuthenticationOk ('R', len=8, code=0) + ReadyForQuery ('Z', len=5, 'I')
+	writePGMsg(c, 'R', []byte{0, 0, 0, 0})
+	writePGMsg(c, 'Z', []byte{'I'})
+
+	for {
+		hdr := make([]byte, 5)
+		if _, err := io.ReadFull(c, hdr); err != nil {
+			return
+		}
+		mType := hdr[0]
+		mLen := int(binary.BigEndian.Uint32(hdr[1:5]))
+		if mLen < 4 || mLen > 65536 {
+			return
+		}
+		body := make([]byte, mLen-4)
+		if _, err := io.ReadFull(c, body); err != nil {
+			return
+		}
+
+		switch mType {
+		case 'X': // Terminate
+			return
+		case 'Q': // Simple Query
+			q := strings.TrimRight(string(body), "\x00")
+			if strings.Contains(strings.ToUpper(q), "SELECT * FROM") {
+				sendMockCustomersResult(c)
+			} else {
+				// Empty query / Ping
+				writePGMsg(c, 'I', nil)
+			}
+			writePGMsg(c, 'Z', []byte{'I'})
+		}
+	}
+}
+
+func sendMockCustomersResult(c net.Conn) {
+	// RowDescription ('T') for 2 text columns: id, email
+	var rd []byte
+	rd = binary.BigEndian.AppendUint16(rd, 2)
+	for _, col := range []string{"id", "email"} {
+		rd = append(rd, []byte(col)...)
+		rd = append(rd, 0)                      // null-terminated name
+		rd = binary.BigEndian.AppendUint32(rd, 0)  // table OID
+		rd = binary.BigEndian.AppendUint16(rd, 0)  // attr num
+		rd = binary.BigEndian.AppendUint32(rd, 25) // TEXT OID = 25
+		rd = binary.BigEndian.AppendUint16(rd, 0xFFFF)
+		rd = binary.BigEndian.AppendUint32(rd, 0xFFFFFFFF)
+		rd = binary.BigEndian.AppendUint16(rd, 0) // text format
+	}
+	writePGMsg(c, 'T', rd)
+
+	// 2 DataRows ('D')
+	rows := [][]string{
+		{"1", "pguser@nbk.com"},
+		{"2", "IBAN EG380019000500000000263180002"},
+	}
+	for _, r := range rows {
+		var dr []byte
+		dr = binary.BigEndian.AppendUint16(dr, uint16(len(r)))
+		for _, v := range r {
+			dr = binary.BigEndian.AppendUint32(dr, uint32(len(v)))
+			dr = append(dr, []byte(v)...)
+		}
+		writePGMsg(c, 'D', dr)
+	}
+	writePGMsg(c, 'C', append([]byte("SELECT 2"), 0))
+}
+
+func writePGMsg(c net.Conn, typ byte, payload []byte) {
+	var buf []byte
+	buf = append(buf, typ)
+	buf = binary.BigEndian.AppendUint32(buf, uint32(len(payload)+4))
+	buf = append(buf, payload...)
+	_, _ = c.Write(buf)
+}

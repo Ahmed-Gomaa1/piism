@@ -51,6 +51,11 @@ func DefaultEngine() *Engine {
 
 // NewEngine constructs the detection engine with optional rule allow-list (onlyIDs) or deny-list (excludeIDs).
 func NewEngine(onlyIDs []string, excludeIDs []string) *Engine {
+	return NewEngineWithCustom(onlyIDs, excludeIDs, nil)
+}
+
+// NewEngineWithCustom constructs the detection engine with built-in rules plus optional custom org rules.
+func NewEngineWithCustom(onlyIDs []string, excludeIDs []string, customRules []Rule) *Engine {
 	rules := []Rule{
 		{
 			ID:         "PII001",
@@ -198,6 +203,10 @@ func NewEngine(onlyIDs []string, excludeIDs []string) *Engine {
 			Pattern:    regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`),
 			Validate:   IsPublicIPv4,
 		},
+	}
+
+	if len(customRules) > 0 {
+		rules = append(rules, customRules...)
 	}
 
 	onlySet := toUpperSet(onlyIDs)

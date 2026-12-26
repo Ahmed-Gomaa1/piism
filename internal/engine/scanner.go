@@ -1,7 +1,9 @@
 package engine
 
 import (
+	"bytes"
 	"compress/gzip"
+	"context"
 	"fmt"
 	"io"
 	"io/fs"
@@ -13,8 +15,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Ahmed-Gomaa1/piism/internal/config"
 	"github.com/Ahmed-Gomaa1/piism/internal/detector"
 	"github.com/Ahmed-Gomaa1/piism/internal/reader"
+	"github.com/Ahmed-Gomaa1/piism/internal/source"
 )
 
 // Match enriches a detector.Finding with its exact file, row, and column location.
@@ -27,23 +31,28 @@ type Match struct {
 	Category   detector.Category `json:"category"`
 	Confidence string            `json:"confidence"`
 	Preview    string            `json:"preview"`
+	Failing    bool              `json:"failing"`
 }
 
 // Report is the aggregated audit result returned by a concurrent scan.
 type Report struct {
-	FilesScanned int     `json:"files_scanned"`
-	RowsScanned  int     `json:"rows_scanned"`
-	TotalMatches int     `json:"total_matches"`
-	WorkersUsed  int     `json:"workers_used"`
-	DurationMs   int64   `json:"duration_ms"`
-	Matches      []Match `json:"matches"`
+	FilesScanned   int     `json:"files_scanned"`
+	RowsScanned    int     `json:"rows_scanned"`
+	TotalMatches   int     `json:"total_matches"`
+	FailingMatches int     `json:"failing_matches"`
+	WorkersUsed    int     `json:"workers_used"`
+	DurationMs     int64   `json:"duration_ms"`
+	Matches        []Match `json:"matches"`
 }
 
 // Options configures the concurrent scanning engine.
 type Options struct {
-	Format     string
-	ShowValues bool
-	Workers    int // <= 0 defaults to runtime.NumCPU()
+	Format      string
+	ShowValues  bool
+	Workers     int            // <= 0 defaults to runtime.NumCPU()
+	SampleLimit int            // <= 0 scans all rows; > 0 stops after N rows per file/table
+	Tables      []string       // Optional table filter for PostgreSQL URIs
+	Policy      *config.Config // Optional piism.yaml governance policy
 }
 
 type fileResult struct {
@@ -62,7 +71,7 @@ func SafePreview(val string) string {
 	return val[:3] + "****" + val[n-3:]
 }
 
-// CollectFiles expands file and directory paths into a deterministic sorted list of scannable files.
+// CollectFiles expands local file and directory paths into a deterministic sorted list of scannable files.
 func CollectFiles(targets []string) ([]string, error) {
 	var files []string
 	for _, target := range targets {
@@ -84,7 +93,6 @@ func CollectFiles(targets []string) ([]string, error) {
 				}
 				return nil
 			}
-			// Skip compiled binaries or hidden metadata files when walking directories.
 			ext := strings.ToLower(filepath.Ext(d.Name()))
 			if ext == ".exe" || ext == ".bin" || ext == ".png" || ext == ".jpg" || ext == ".pdf" || ext == ".zip" {
 				return nil
@@ -100,7 +108,132 @@ func CollectFiles(targets []string) ([]string, error) {
 	return files, nil
 }
 
-// ScanFiles scans multiple files concurrently using a bounded Go worker pool
+// ScanTargets handles any combination of local files/directories, cloud URIs (s3://, gs://, az://, https://),
+// and PostgreSQL database URIs (postgres://) in a single unified Report.
+func ScanTargets(ctx context.Context, targets []string, eng *detector.Engine, opts Options) (Report, error) {
+	start := time.Now()
+	var localTargets, remoteURIs, dbURIs []string
+
+	for _, t := range targets {
+		switch {
+		case source.IsDatabaseURI(t):
+			dbURIs = append(dbURIs, t)
+		case source.IsRemoteURI(t):
+			remoteURIs = append(remoteURIs, t)
+		default:
+			localTargets = append(localTargets, t)
+		}
+	}
+
+	combined := Report{Matches: []Match{}}
+
+	if len(localTargets) > 0 {
+		files, err := CollectFiles(localTargets)
+		if err != nil {
+			return combined, err
+		}
+		rep, err := ScanFiles(files, eng, opts)
+		if err != nil {
+			return combined, err
+		}
+		mergeReport(&combined, rep)
+	}
+
+	for _, uri := range remoteURIs {
+		rep, err := ScanRemoteURI(ctx, uri, eng, opts)
+		if err != nil {
+			return combined, err
+		}
+		mergeReport(&combined, rep)
+	}
+
+	for _, dbURI := range dbURIs {
+		rep, err := ScanPostgresURI(ctx, dbURI, eng, opts)
+		if err != nil {
+			return combined, err
+		}
+		mergeReport(&combined, rep)
+	}
+
+	finalizeReport(&combined, start)
+	return combined, nil
+}
+
+// ScanRemoteURI streams a cloud object (s3://, gs://, az://, http(s)://) and scans it directly.
+func ScanRemoteURI(ctx context.Context, uri string, eng *detector.Engine, opts Options) (Report, error) {
+	start := time.Now()
+	rc, logicalName, err := source.OpenRemote(ctx, uri)
+	if err != nil {
+		return Report{Matches: []Match{}}, err
+	}
+	defer rc.Close()
+
+	var r io.Reader = rc
+	if strings.HasSuffix(strings.ToLower(logicalName), ".gz") {
+		gz, gzErr := gzip.NewReader(rc)
+		if gzErr != nil {
+			return Report{Matches: []Match{}}, fmt.Errorf("opening remote gzip %s: %w", uri, gzErr)
+		}
+		defer gz.Close()
+		r = gz
+		logicalName = logicalName[:len(logicalName)-3]
+	}
+
+	var rows int
+	var matches []Match
+	if reader.DetectFormat(opts.Format, logicalName) == "parquet" {
+		// Parquet requires random access to read the file footer, so buffer remote Parquet bytes.
+		data, readErr := io.ReadAll(r)
+		if readErr != nil {
+			return Report{Matches: []Match{}}, fmt.Errorf("downloading remote parquet %s: %w", uri, readErr)
+		}
+		ps, pErr := reader.OpenParquetReaderAt(bytes.NewReader(data), int64(len(data)))
+		if pErr != nil {
+			return Report{Matches: []Match{}}, pErr
+		}
+		defer ps.Close()
+		rows, matches, err = scanRecordStream(ps, uri, eng, opts)
+	} else {
+		rows, matches, err = scanStream(r, uri, logicalName, eng, opts)
+	}
+	if err != nil {
+		return Report{Matches: []Match{}}, err
+	}
+
+	rep := Report{
+		FilesScanned: 1,
+		RowsScanned:  rows,
+		WorkersUsed:  1,
+		Matches:      matches,
+	}
+	finalizeReport(&rep, start)
+	return rep, nil
+}
+
+// ScanPostgresURI samples rows read-only from PostgreSQL tables and scans them against all rules.
+func ScanPostgresURI(ctx context.Context, dbURI string, eng *detector.Engine, opts Options) (Report, error) {
+	start := time.Now()
+	samples, err := source.SamplePostgres(ctx, dbURI, opts.Tables, opts.SampleLimit)
+	if err != nil {
+		return Report{Matches: []Match{}}, err
+	}
+
+	rep := Report{
+		WorkersUsed: 1,
+		Matches:     []Match{},
+	}
+	for _, tbl := range samples {
+		rep.FilesScanned++
+		for _, rec := range tbl.Records {
+			rep.RowsScanned++
+			rep.Matches = append(rep.Matches, scanRecord(rec, tbl.TableLabel, eng, opts)...)
+		}
+	}
+	finalizeReport(&rep, start)
+	return rep, nil
+}
+
+// ScanFiles scans multiple local files concurrently using a bounded Go worker pool
 // (goroutines + buffered channels + sync.WaitGroup) and returns a deterministic Report.
 func ScanFiles(files []string, eng *detector.Engine, opts Options) (Report, error) {
 	start := time.Now()
@@ -149,7 +282,6 @@ func ScanFiles(files []string, eng *detector.Engine, opts Options) (Report, erro
 	}
 	close(jobs)
 
-	// Close results channel once all worker goroutines finish.
 	go func() {
 		wg.Wait()
 		close(results)
@@ -170,9 +302,132 @@ func ScanFiles(files []string, eng *detector.Engine, opts Options) (Report, erro
 		return report, firstErr
 	}
 
-	// Deterministic ordering regardless of which goroutine finished first.
-	sort.Slice(report.Matches, func(i, j int) bool {
-		a, b := report.Matches[i], report.Matches[j]
+	finalizeReport(&report, start)
+	return report, nil
+}
+
+// ScanReader scans an io.Reader (such as stdin) in O(1) memory.
+func ScanReader(r io.Reader, label string, eng *detector.Engine, opts Options) (Report, error) {
+	start := time.Now()
+	rows, matches, err := scanStream(r, label, label, eng, opts)
+	rep := Report{
+		FilesScanned: 1,
+		RowsScanned:  rows,
+		WorkersUsed:  1,
+		Matches:      matches,
+	}
+	finalizeReport(&rep, start)
+	return rep, err
+}
+
+func scanSingleFile(path string, eng *detector.Engine, opts Options) (int, []Match, error) {
+	if reader.DetectFormat(opts.Format, path) == "parquet" {
+		ps, err := reader.OpenParquetFile(path)
+		if err != nil {
+			return 0, nil, err
+		}
+		defer ps.Close()
+		return scanRecordStream(ps, path, eng, opts)
+	}
+
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer f.Close()
+
+	var r io.Reader = f
+	logicalName := path
+	if strings.HasSuffix(strings.ToLower(path), ".gz") {
+		gz, gzErr := gzip.NewReader(f)
+		if gzErr != nil {
+			return 0, nil, fmt.Errorf("opening gzip stream: %w", gzErr)
+		}
+		defer gz.Close()
+		r = gz
+		logicalName = path[:len(path)-3]
+	}
+
+	return scanStream(r, path, logicalName, eng, opts)
+}
+
+func scanStream(r io.Reader, reportLabel string, formatHint string, eng *detector.Engine, opts Options) (int, []Match, error) {
+	stream, err := reader.OpenStream(r, opts.Format, formatHint)
+	if err != nil {
+		return 0, nil, err
+	}
+	return scanRecordStream(stream, reportLabel, eng, opts)
+}
+
+func scanRecordStream(stream reader.Stream, label string, eng *detector.Engine, opts Options) (int, []Match, error) {
+	rows := 0
+	var matches []Match
+	for {
+		if opts.SampleLimit > 0 && rows >= opts.SampleLimit {
+			return rows, matches, nil
+		}
+		rec, err := stream.Next()
+		if err == io.EOF {
+			return rows, matches, nil
+		}
+		if err != nil {
+			return rows, matches, err
+		}
+		rows++
+		matches = append(matches, scanRecord(rec, label, eng, opts)...)
+	}
+}
+
+func scanRecord(rec reader.Record, label string, eng *detector.Engine, opts Options) []Match {
+	var out []Match
+	for _, field := range rec.Fields {
+		if opts.Policy != nil && opts.Policy.ShouldIgnoreColumn(field.Column) {
+			continue
+		}
+		findings := eng.Scan(field.Value)
+		for _, f := range findings {
+			if opts.Policy != nil && opts.Policy.ShouldIgnoreValue(f.Value) {
+				continue
+			}
+			preview := SafePreview(f.Value)
+			if opts.ShowValues {
+				preview = f.Value
+			}
+			failing := true
+			if opts.Policy != nil {
+				failing = opts.Policy.ShouldFailOnCategory(f.Category)
+			}
+			out = append(out, Match{
+				File:       label,
+				Row:        rec.RowNum,
+				Column:     field.Column,
+				RuleID:     f.RuleID,
+				RuleName:   f.RuleName,
+				Category:   f.Category,
+				Confidence: f.Confidence,
+				Preview:    preview,
+				Failing:    failing,
+			})
+		}
+	}
+	return out
+}
+
+func mergeReport(dst *Report, src Report) {
+	dst.FilesScanned += src.FilesScanned
+	dst.RowsScanned += src.RowsScanned
+	if src.WorkersUsed > dst.WorkersUsed {
+		dst.WorkersUsed = src.WorkersUsed
+	}
+	dst.Matches = append(dst.Matches, src.Matches...)
+}
+
+func finalizeReport(rep *Report, start time.Time) {
+	if rep.Matches == nil {
+		rep.Matches = []Match{}
+	}
+	sort.Slice(rep.Matches, func(i, j int) bool {
+		a, b := rep.Matches[i], rep.Matches[j]
 		if a.File != b.File {
 			return a.File < b.File
 		}
@@ -184,88 +439,13 @@ func ScanFiles(files []string, eng *detector.Engine, opts Options) (Report, erro
 		}
 		return a.RuleID < b.RuleID
 	})
-
-	report.TotalMatches = len(report.Matches)
-	report.DurationMs = time.Since(start).Milliseconds()
-	return report, nil
-}
-
-// ScanReader scans an io.Reader (such as stdin) in O(1) memory.
-func ScanReader(r io.Reader, label string, eng *detector.Engine, opts Options) (Report, error) {
-	start := time.Now()
-	rows, matches, err := scanStream(r, label, eng, opts)
-	report := Report{
-		FilesScanned: 1,
-		RowsScanned:  rows,
-		TotalMatches: len(matches),
-		WorkersUsed:  1,
-		DurationMs:   time.Since(start).Milliseconds(),
-		Matches:      matches,
-	}
-	if report.Matches == nil {
-		report.Matches = []Match{}
-	}
-	return report, err
-}
-
-func scanSingleFile(path string, eng *detector.Engine, opts Options) (int, []Match, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return 0, nil, err
-	}
-	defer f.Close()
-
-	var r io.Reader = f
-	logicalName := path
-	// Transparently stream .gz compressed data files (e.g. export.csv.gz, events.jsonl.gz) in O(1) RAM!
-	if strings.HasSuffix(strings.ToLower(path), ".gz") {
-		gz, gzErr := gzip.NewReader(f)
-		if gzErr != nil {
-			return 0, nil, fmt.Errorf("opening gzip stream: %w", gzErr)
-		}
-		defer gz.Close()
-		r = gz
-		logicalName = path[:len(path)-3]
-	}
-
-	return scanStream(r, logicalName, eng, opts)
-}
-
-func scanStream(r io.Reader, label string, eng *detector.Engine, opts Options) (int, []Match, error) {
-	stream, err := reader.OpenStream(r, opts.Format, label)
-	if err != nil {
-		return 0, nil, err
-	}
-
-	rows := 0
-	var matches []Match
-	for {
-		rec, err := stream.Next()
-		if err == io.EOF {
-			return rows, matches, nil
-		}
-		if err != nil {
-			return rows, matches, err
-		}
-		rows++
-		for _, field := range rec.Fields {
-			findings := eng.Scan(field.Value)
-			for _, f := range findings {
-				preview := SafePreview(f.Value)
-				if opts.ShowValues {
-					preview = f.Value
-				}
-				matches = append(matches, Match{
-					File:       label,
-					Row:        rec.RowNum,
-					Column:     field.Column,
-					RuleID:     f.RuleID,
-					RuleName:   f.RuleName,
-					Category:   f.Category,
-					Confidence: f.Confidence,
-					Preview:    preview,
-				})
-			}
+	rep.TotalMatches = len(rep.Matches)
+	failing := 0
+	for _, m := range rep.Matches {
+		if m.Failing {
+			failing++
 		}
 	}
+	rep.FailingMatches = failing
+	rep.DurationMs = time.Since(start).Milliseconds()
 }

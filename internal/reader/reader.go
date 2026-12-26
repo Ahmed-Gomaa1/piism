@@ -41,6 +41,8 @@ func DetectFormat(explicit string, filename string) string {
 		return "csv"
 	case ".jsonl", ".ndjson", ".json":
 		return "jsonl"
+	case ".parquet", ".pq":
+		return "parquet"
 	default:
 		return "text"
 	}

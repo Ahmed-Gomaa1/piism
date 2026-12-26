@@ -12,6 +12,7 @@ import (
 	"io"
 	"strings"
 
+	"github.com/Ahmed-Gomaa1/piism/internal/config"
 	"github.com/Ahmed-Gomaa1/piism/internal/detector"
 )
 
@@ -30,11 +31,18 @@ type Stats struct {
 	TokensMasked  int `json:"tokens_masked"`
 }
 
-// Masker applies surgical in-place masking on text, CSV, JSONL, and log streams.
+// Masker applies surgical in-place masking on text, CSV, JSONL, Parquet, and log streams.
 type Masker struct {
 	engine *detector.Engine
 	mode   Mode
 	salt   []byte
+	policy *config.Config
+}
+
+// WithPolicy attaches a piism.yaml governance policy (ignore_columns, ignore_patterns, force_mask_columns, custom prefixes).
+func (m *Masker) WithPolicy(cfg *config.Config) *Masker {
+	m.policy = cfg
+	return m
 }
 
 // New constructs a Masker. When mode is ModeHMAC, a non-empty secret salt is required
@@ -57,12 +65,56 @@ func New(engine *detector.Engine, mode Mode, salt string) (*Masker, error) {
 	}, nil
 }
 
+// MaskField masks one named column value, honoring piism.yaml ignore_columns, ignore_patterns,
+// and force_mask_columns (which deterministically pseudonymizes full non-empty cells like customer names).
+func (m *Masker) MaskField(column string, text string) (string, int) {
+	if strings.TrimSpace(text) == "" {
+		return text, 0
+	}
+	if m.policy != nil && m.policy.ShouldIgnoreColumn(column) {
+		return text, 0
+	}
+	if m.policy != nil && m.policy.IsForceMaskColumn(column) {
+		// Idempotency guard: do not double-mask values already produced by force_mask_columns.
+		if strings.HasPrefix(text, "FIELD_") || text == "[REDACTED_FIELD]" {
+			return text, 0
+		}
+		switch m.mode {
+		case ModeRedact:
+			return "[REDACTED_FIELD]", 1
+		case ModePartial:
+			n := len(text)
+			if n <= 4 {
+				return strings.Repeat("*", n), 1
+			}
+			return text[:2] + "****" + text[n-2:], 1
+		case ModeHMAC:
+			norm := strings.ToLower(strings.TrimSpace(text))
+			return "FIELD_" + m.hmacHex("FORCE_"+strings.ToUpper(column), norm), 1
+		}
+	}
+	return m.MaskString(text)
+}
+
 // MaskString replaces only the exact [Start:End] byte spans of verified PII/secrets
 // inside text, preserving surrounding prose, punctuation, and formatting in O(N) time.
 func (m *Masker) MaskString(text string) (string, int) {
-	findings := m.engine.Scan(text)
-	if len(findings) == 0 {
+	rawFindings := m.engine.Scan(text)
+	if len(rawFindings) == 0 {
 		return text, 0
+	}
+
+	findings := rawFindings
+	if m.policy != nil && len(m.policy.IgnorePatterns) > 0 {
+		findings = make([]detector.Finding, 0, len(rawFindings))
+		for _, f := range rawFindings {
+			if !m.policy.ShouldIgnoreValue(f.Value) {
+				findings = append(findings, f)
+			}
+		}
+		if len(findings) == 0 {
+			return text, 0
+		}
 	}
 
 	var b strings.Builder
@@ -91,6 +143,11 @@ func (m *Masker) transform(f detector.Finding) string {
 	case ModeHMAC:
 		norm := normalizeForJoin(f.RuleID, f.Value)
 		digest := m.hmacHex(f.RuleID, norm)
+		if m.policy != nil {
+			if customPrefix := m.policy.MaskPrefixFor(f.RuleID); customPrefix != "" {
+				return customPrefix + digest
+			}
+		}
 		return formatPreservingToken(f.RuleID, digest)
 	default:
 		return "[REDACTED]"
@@ -186,7 +243,11 @@ func (m *Masker) MaskCSV(r io.Reader, w io.Writer) (Stats, error) {
 		}
 		stats.RowsProcessed++
 		for i, cell := range row {
-			masked, count := m.MaskString(cell)
+			colName := ""
+			if i < len(header) {
+				colName = strings.TrimSpace(header[i])
+			}
+			masked, count := m.MaskField(colName, cell)
 			row[i] = masked
 			stats.TokensMasked += count
 		}
@@ -229,7 +290,7 @@ func (m *Masker) MaskJSONL(r io.Reader, w io.Writer) (Stats, error) {
 			stats.TokensMasked += count
 			_, _ = bw.WriteString(maskedLine + "\n")
 		} else {
-			maskedObj, count := m.maskJSONValue(obj)
+			maskedObj, count := m.maskJSONValue("", obj)
 			stats.TokensMasked += count
 			outBytes, encErr := json.Marshal(maskedObj)
 			if encErr != nil {
@@ -247,13 +308,17 @@ func (m *Masker) MaskJSONL(r io.Reader, w io.Writer) (Stats, error) {
 	return stats, bw.Flush()
 }
 
-func (m *Masker) maskJSONValue(v any) (any, int) {
+func (m *Masker) maskJSONValue(path string, v any) (any, int) {
 	switch val := v.(type) {
 	case map[string]any:
 		total := 0
 		out := make(map[string]any, len(val))
 		for k, child := range val {
-			maskedChild, c := m.maskJSONValue(child)
+			nextPath := k
+			if path != "" {
+				nextPath = path + "." + k
+			}
+			maskedChild, c := m.maskJSONValue(nextPath, child)
 			out[k] = maskedChild
 			total += c
 		}
@@ -262,13 +327,13 @@ func (m *Masker) maskJSONValue(v any) (any, int) {
 		total := 0
 		out := make([]any, len(val))
 		for i, child := range val {
-			maskedChild, c := m.maskJSONValue(child)
+			maskedChild, c := m.maskJSONValue(path, child)
 			out[i] = maskedChild
 			total += c
 		}
 		return out, total
 	case string:
-		return m.MaskString(val)
+		return m.MaskField(path, val)
 	default:
 		return v, 0
 	}

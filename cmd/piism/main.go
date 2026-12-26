@@ -2,6 +2,7 @@ package main
 
 import (
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Ahmed-Gomaa1/piism/internal/config"
 	"github.com/Ahmed-Gomaa1/piism/internal/detector"
 	"github.com/Ahmed-Gomaa1/piism/internal/engine"
 	"github.com/Ahmed-Gomaa1/piism/internal/masker"
@@ -18,7 +20,7 @@ import (
 	"github.com/Ahmed-Gomaa1/piism/internal/report"
 )
 
-const version = "0.2.0"
+const version = "0.5.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -31,8 +33,10 @@ func main() {
 		os.Exit(runScan(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
 	case "mask":
 		os.Exit(runMask(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
+	case "init":
+		os.Exit(runInit(os.Args[2:], os.Stdout, os.Stderr))
 	case "rules":
-		runRules(os.Stdout)
+		os.Exit(runRules(os.Args[2:], os.Stdout, os.Stderr))
 	case "version", "--version", "-v":
 		fmt.Printf("piism v%s\n", version)
 	case "help", "--help", "-h":
@@ -48,35 +52,94 @@ func printUsage() {
 	fmt.Print(`piism — Streaming PII Scanner & Join-Safe Anonymizer (GDPR / PCI-DSS)
 
 Usage:
-  piism scan [flags] <file|dir|->   Scan files, directories, .gz archives, or stdin
-  piism mask [flags] <file|->       Mask or pseudonymize PII in-stream (CSV/JSONL/Text/.gz)
-  piism rules                       List all built-in detection rules
-  piism version                     Show version
+  piism scan [flags] <file|dir|s3://|gs://|az://|postgres://|->   Scan local files, Parquet, Cloud, or Postgres
+  piism mask [flags] <file|->                                     Mask PII in-stream (CSV/JSONL/Parquet/Text/.gz)
+  piism init [flags]                                              Create a starter piism.yaml governance policy
+  piism rules [flags]                                             List built-in + custom rules
+  piism version                                                   Show version
 
 Examples:
   piism scan examples/
-  piism scan --sarif --workers 4 examples/ > piism.sarif
-  piism mask --mode hmac --salt-env PIISM_SALT -o safe.csv examples/transactions.csv
-  cat examples/app.log | piism mask --mode redact -
+  piism scan --sample 1000 s3://my-bucket/staging/users.parquet
+  piism scan --sample 500 --table public.customers postgres://ro_user:pass@host:5432/db
+  piism mask --mode hmac --salt-env PIISM_SALT -o safe.parquet users.parquet
+  piism init
 `)
 }
 
-func runRules(w io.Writer) {
-	eng := detector.DefaultEngine()
-	fmt.Fprintf(w, "%-8s %-22s %-11s %-10s\n", "RULE", "NAME", "CATEGORY", "CONFIDENCE")
-	fmt.Fprintln(w, strings.Repeat("-", 55))
-	for _, r := range eng.Rules() {
-		fmt.Fprintf(w, "%-8s %-22s %-11s %-10s\n", r.ID, r.Name, r.Category, r.Confidence)
+func buildEngineFromConfig(cfgPath string, onlyFlag string, excludeFlag string) (*detector.Engine, *config.Config, error) {
+	cfg, _, err := config.Load(cfgPath)
+	if err != nil {
+		return nil, nil, err
 	}
+	customRules, err := cfg.CompileCustomRules()
+	if err != nil {
+		return nil, nil, err
+	}
+	only := splitCSVFlag(onlyFlag)
+	if len(only) == 0 {
+		only = cfg.OnlyRules
+	}
+	exclude := splitCSVFlag(excludeFlag)
+	if len(exclude) == 0 {
+		exclude = cfg.ExcludeRules
+	}
+	return detector.NewEngineWithCustom(only, exclude, customRules), cfg, nil
+}
+
+func runInit(args []string, stdout io.Writer, stderr io.Writer) int {
+	fsFlags := flag.NewFlagSet("init", flag.ContinueOnError)
+	fsFlags.SetOutput(stderr)
+	outPath := fsFlags.String("o", "piism.yaml", "Target path for starter config")
+	force := fsFlags.Bool("force", false, "Overwrite existing file")
+	if err := fsFlags.Parse(args); err != nil {
+		return 2
+	}
+
+	if !*force {
+		if _, err := os.Stat(*outPath); err == nil {
+			fmt.Fprintf(stderr, "Error: %s already exists (pass --force to overwrite)\n", *outPath)
+			return 2
+		}
+	}
+	if err := os.WriteFile(*outPath, []byte(config.StarterYAML()), 0o644); err != nil {
+		fmt.Fprintf(stderr, "Error writing %s: %v\n", *outPath, err)
+		return 2
+	}
+	fmt.Fprintf(stdout, "[OK] Created starter governance policy at %s\n", *outPath)
+	return 0
+}
+
+func runRules(args []string, stdout io.Writer, stderr io.Writer) int {
+	fsFlags := flag.NewFlagSet("rules", flag.ContinueOnError)
+	fsFlags.SetOutput(stderr)
+	cfgFlag := fsFlags.String("config", "", "Optional path to piism.yaml")
+	if err := fsFlags.Parse(args); err != nil {
+		return 2
+	}
+	eng, _, err := buildEngineFromConfig(*cfgFlag, "", "")
+	if err != nil {
+		fmt.Fprintf(stderr, "Error: %v\n", err)
+		return 2
+	}
+	fmt.Fprintf(stdout, "%-8s %-22s %-11s %-10s\n", "RULE", "NAME", "CATEGORY", "CONFIDENCE")
+	fmt.Fprintln(stdout, strings.Repeat("-", 55))
+	for _, r := range eng.Rules() {
+		fmt.Fprintf(stdout, "%-8s %-22s %-11s %-10s\n", r.ID, r.Name, r.Category, r.Confidence)
+	}
+	return 0
 }
 
 func runScan(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer) int {
 	fsFlags := flag.NewFlagSet("scan", flag.ContinueOnError)
 	fsFlags.SetOutput(stderr)
-	formatFlag := fsFlags.String("format", "auto", "Input format: auto, csv, jsonl, text")
+	formatFlag := fsFlags.String("format", "auto", "Input format: auto, csv, jsonl, parquet, text")
+	cfgFlag := fsFlags.String("config", "", "Path to piism.yaml policy file (auto-detected if present)")
 	jsonOut := fsFlags.Bool("json", false, "Output machine-readable JSON report")
 	sarifOut := fsFlags.Bool("sarif", false, "Output SARIF 2.1.0 report for GitHub Code Scanning")
 	workers := fsFlags.Int("workers", 0, "Number of concurrent worker goroutines (0 = NumCPU)")
+	sampleLimit := fsFlags.Int("sample", 0, "Scan at most N rows per file/table (0 = scan all)")
+	tableFlag := fsFlags.String("table", "", "Comma-separated table names for Postgres URIs (default: auto-discover)")
 	onlyFlag := fsFlags.String("only", "", "Comma-separated rule IDs to run (e.g. PII001,PII002)")
 	excludeFlag := fsFlags.String("exclude", "", "Comma-separated rule IDs to skip (e.g. PII014)")
 	showValues := fsFlags.Bool("show-values", false, "Show raw unmasked values (WARNING: unsafe for CI logs)")
@@ -87,29 +150,30 @@ func runScan(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer)
 
 	targets := fsFlags.Args()
 	if len(targets) == 0 {
-		fmt.Fprintln(stderr, "Error: provide a file path, directory, or '-' for stdin.")
+		fmt.Fprintln(stderr, "Error: provide a file, folder, cloud/postgres URI, or '-' for stdin.")
 		return 2
 	}
 
-	eng := detector.NewEngine(splitCSVFlag(*onlyFlag), splitCSVFlag(*excludeFlag))
+	eng, cfg, err := buildEngineFromConfig(*cfgFlag, *onlyFlag, *excludeFlag)
+	if err != nil {
+		fmt.Fprintf(stderr, "Error: %v\n", err)
+		return 2
+	}
+
 	opts := engine.Options{
-		Format:     *formatFlag,
-		ShowValues: *showValues,
-		Workers:    *workers,
+		Format:      *formatFlag,
+		ShowValues:  *showValues,
+		Workers:     *workers,
+		SampleLimit: *sampleLimit,
+		Tables:      splitCSVFlag(*tableFlag),
+		Policy:      cfg,
 	}
 
 	var rep engine.Report
-	var err error
-
 	if len(targets) == 1 && targets[0] == "-" {
 		rep, err = engine.ScanReader(stdin, "<stdin>", eng, opts)
 	} else {
-		files, collectErr := engine.CollectFiles(targets)
-		if collectErr != nil {
-			fmt.Fprintf(stderr, "Error: %v\n", collectErr)
-			return 2
-		}
-		rep, err = engine.ScanFiles(files, eng, opts)
+		rep, err = engine.ScanTargets(context.Background(), targets, eng, opts)
 	}
 	if err != nil {
 		fmt.Fprintf(stderr, "Error: %v\n", err)
@@ -130,7 +194,7 @@ func runScan(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer)
 		printTerminalReport(stdout, rep)
 	}
 
-	if rep.TotalMatches > 0 {
+	if rep.FailingMatches > 0 {
 		return 1
 	}
 	return 0
@@ -138,18 +202,28 @@ func runScan(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer)
 
 func printTerminalReport(w io.Writer, r engine.Report) {
 	if r.TotalMatches == 0 {
-		fmt.Fprintf(w, "[OK] piism: 0 leaks found (%d file(s), %d row(s), %d worker(s) in %dms)\n",
+		fmt.Fprintf(w, "[OK] piism: 0 leaks found (%d source(s), %d row(s), %d worker(s) in %dms)\n",
 			r.FilesScanned, r.RowsScanned, r.WorkersUsed, r.DurationMs)
 		return
 	}
 
-	fmt.Fprintf(w, "[LEAK DETECTED] piism found %d issue(s) across %d file(s) (%d rows, %d worker(s) in %dms):\n\n",
-		r.TotalMatches, r.FilesScanned, r.RowsScanned, r.WorkersUsed, r.DurationMs)
-	fmt.Fprintf(w, "%-26s %-6s %-22s %-8s %-10s %s\n", "FILE", "ROW", "COLUMN", "RULE", "CATEGORY", "PREVIEW")
+	status := "LEAK DETECTED"
+	if r.FailingMatches == 0 {
+		status = "WARNINGS ONLY"
+	}
+	fmt.Fprintf(w, "[%s] piism found %d issue(s) (%d failing) across %d source(s) (%d rows, %d worker(s) in %dms):\n\n",
+		status, r.TotalMatches, r.FailingMatches, r.FilesScanned, r.RowsScanned, r.WorkersUsed, r.DurationMs)
+	fmt.Fprintf(w, "%-26s %-6s %-22s %-8s %-10s %s\n", "SOURCE", "ROW", "COLUMN", "RULE", "CATEGORY", "PREVIEW")
 	fmt.Fprintln(w, strings.Repeat("-", 92))
 	for _, m := range r.Matches {
+		label := m.File
+		if !strings.HasPrefix(label, "postgres:") && !strings.HasPrefix(label, "s3://") &&
+			!strings.HasPrefix(label, "gs://") && !strings.HasPrefix(label, "az://") &&
+			!strings.HasPrefix(label, "http://") && !strings.HasPrefix(label, "https://") {
+			label = filepath.Base(label)
+		}
 		fmt.Fprintf(w, "%-26s %-6d %-22s %-8s %-10s %s\n",
-			filepath.Base(m.File), m.Row, m.Column, m.RuleID, m.Category, m.Preview)
+			label, m.Row, m.Column, m.RuleID, m.Category, m.Preview)
 	}
 }
 
@@ -157,7 +231,8 @@ func runMask(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer)
 	fsFlags := flag.NewFlagSet("mask", flag.ContinueOnError)
 	fsFlags.SetOutput(stderr)
 	modeFlag := fsFlags.String("mode", "hmac", "Mask mode: hmac (join-safe), redact, partial")
-	formatFlag := fsFlags.String("format", "auto", "Input format: auto, csv, jsonl, text")
+	formatFlag := fsFlags.String("format", "auto", "Input format: auto, csv, jsonl, parquet, text")
+	cfgFlag := fsFlags.String("config", "", "Path to piism.yaml policy file (auto-detected if present)")
 	outPath := fsFlags.String("o", "", "Output file path (defaults to stdout for Unix piping)")
 	saltEnv := fsFlags.String("salt-env", "PIISM_SALT", "Environment variable holding the secret HMAC salt")
 	saltFlag := fsFlags.String("salt", "", "Inline HMAC salt (prefer --salt-env so secrets stay out of shell history)")
@@ -179,40 +254,21 @@ func runMask(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer)
 		salt = os.Getenv(*saltEnv)
 	}
 
-	eng := detector.NewEngine(splitCSVFlag(*onlyFlag), splitCSVFlag(*excludeFlag))
-	m, err := masker.New(eng, masker.Mode(strings.ToLower(*modeFlag)), salt)
+	eng, cfg, err := buildEngineFromConfig(*cfgFlag, *onlyFlag, *excludeFlag)
 	if err != nil {
 		fmt.Fprintf(stderr, "Error: %v\n", err)
 		return 2
 	}
 
-	var inReader io.Reader
+	m, err := masker.New(eng, masker.Mode(strings.ToLower(*modeFlag)), salt)
+	if err != nil {
+		fmt.Fprintf(stderr, "Error: %v\n", err)
+		return 2
+	}
+	m.WithPolicy(cfg)
+
 	inputTarget := targets[0]
 	logicalName := inputTarget
-	if inputTarget == "-" {
-		inReader = stdin
-	} else {
-		f, err := os.Open(inputTarget)
-		if err != nil {
-			fmt.Fprintf(stderr, "Error opening %s: %v\n", inputTarget, err)
-			return 2
-		}
-		defer f.Close()
-		inReader = f
-
-		// Support transparent streaming decompression of .gz inputs in `piism mask` too.
-		if strings.HasSuffix(strings.ToLower(inputTarget), ".gz") {
-			gz, gzErr := gzip.NewReader(f)
-			if gzErr != nil {
-				fmt.Fprintf(stderr, "Error reading gzip %s: %v\n", inputTarget, gzErr)
-				return 2
-			}
-			defer gz.Close()
-			inReader = gz
-			logicalName = inputTarget[:len(inputTarget)-3]
-		}
-	}
-
 	var outWriter io.Writer
 	if *outPath == "" || *outPath == "-" {
 		outWriter = stdout
@@ -228,6 +284,59 @@ func runMask(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer)
 
 	start := time.Now()
 	resolvedFormat := reader.DetectFormat(*formatFlag, logicalName)
+
+	// Parquet requires io.ReaderAt to read metadata footer before streaming row groups.
+	if resolvedFormat == "parquet" {
+		if inputTarget == "-" {
+			fmt.Fprintln(stderr, "Error: parquet masking requires a local file path (not stdin).")
+			return 2
+		}
+		f, err := os.Open(inputTarget)
+		if err != nil {
+			fmt.Fprintf(stderr, "Error opening %s: %v\n", inputTarget, err)
+			return 2
+		}
+		defer f.Close()
+		info, err := f.Stat()
+		if err != nil {
+			fmt.Fprintf(stderr, "Error stat %s: %v\n", inputTarget, err)
+			return 2
+		}
+		stats, err := m.MaskParquet(f, info.Size(), outWriter)
+		if err != nil {
+			fmt.Fprintf(stderr, "Error masking parquet %s: %v\n", inputTarget, err)
+			return 2
+		}
+		fmt.Fprintf(stderr, "[MASKED] mode=%s format=parquet rows=%d tokens_masked=%d duration=%dms\n",
+			*modeFlag, stats.RowsProcessed, stats.TokensMasked, time.Since(start).Milliseconds())
+		return 0
+	}
+
+	var inReader io.Reader
+	if inputTarget == "-" {
+		inReader = stdin
+	} else {
+		f, err := os.Open(inputTarget)
+		if err != nil {
+			fmt.Fprintf(stderr, "Error opening %s: %v\n", inputTarget, err)
+			return 2
+		}
+		defer f.Close()
+		inReader = f
+
+		if strings.HasSuffix(strings.ToLower(inputTarget), ".gz") {
+			gz, gzErr := gzip.NewReader(f)
+			if gzErr != nil {
+				fmt.Fprintf(stderr, "Error reading gzip %s: %v\n", inputTarget, gzErr)
+				return 2
+			}
+			defer gz.Close()
+			inReader = gz
+			logicalName = inputTarget[:len(inputTarget)-3]
+			resolvedFormat = reader.DetectFormat(*formatFlag, logicalName)
+		}
+	}
+
 	var stats masker.Stats
 	switch resolvedFormat {
 	case "csv":
@@ -245,7 +354,6 @@ func runMask(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer)
 		return 2
 	}
 
-	// Always write summary stats to stderr so stdout remains pure data for Unix piping.
 	fmt.Fprintf(stderr, "[MASKED] mode=%s format=%s rows=%d tokens_masked=%d duration=%dms\n",
 		*modeFlag, resolvedFormat, stats.RowsProcessed, stats.TokensMasked, time.Since(start).Milliseconds())
 	return 0
