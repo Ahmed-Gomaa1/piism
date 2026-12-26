@@ -1,0 +1,11 @@
+# Compiled binaries
+/piism
+/piism.exe
+/dist/
+*.exe
+*.test
+*.out
+
+# Coverage & local caches
+coverage.html
+.DS_Store

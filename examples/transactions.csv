@@ -1,0 +1,4 @@
+tx_id,customer_email,amount_egp,swift_notes
+TX-1001,ahmed.gomaa@nbk.com,15000.00,"Salary transfer IBAN EG380019000500000000263180002"
+TX-1002,u_9f8a2c1e@anon.invalid,420.50,"Clean order ref 9999888877776661"
+TX-1003,sara@fintech.de,8900.00,"Card 4532-0151-1283-0366 phone 01012345678 NID 30105150101234"

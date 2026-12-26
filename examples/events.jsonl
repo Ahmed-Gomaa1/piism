@@ -1,0 +1,2 @@
+{"event_id":"ev_01","customer":{"name":"Omar","contact":{"email":"omar@cairobank.eg","phone":"+201012345678"},"billing":{"iban":"DE89 3704 0044 0532 0130 00"}}}
+{"event_id":"ev_02","customer":{"name":"Clean","contact":{"email":"u_abc123@anon.invalid"}},"status":"OK"}

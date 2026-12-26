@@ -1,0 +1,226 @@
+package detector
+
+import (
+	"regexp"
+	"sort"
+	"strings"
+)
+
+// Category classifies detected sensitive data for GDPR / PCI-DSS / Security reporting.
+type Category string
+
+const (
+	CategoryFinancial Category = "FINANCIAL" // Credit cards (PCI-DSS), IBANs
+	CategoryPII       Category = "PII"       // Emails, National IDs, Phones
+	CategorySecret    Category = "SECRET"    // API keys, JWTs, Cloud credentials
+)
+
+// Finding represents one verified sensitive token located at exact byte offsets [Start:End].
+type Finding struct {
+	RuleID     string   `json:"rule_id"`
+	RuleName   string   `json:"rule_name"`
+	Category   Category `json:"category"`
+	Value      string   `json:"value"`
+	Start      int      `json:"start"`      // 0-based byte offset in scanned string
+	End        int      `json:"end"`        // exclusive byte offset
+	Confidence string   `json:"confidence"` // "high" | "medium"
+}
+
+// Rule defines a 2-stage detector:
+//  1. Fast pre-compiled regex to extract candidates.
+//  2. Optional mathematical/domain validator to eliminate false positives.
+type Rule struct {
+	ID         string
+	Name       string
+	Category   Category
+	Confidence string
+	Priority   int // Higher priority wins when two rules match overlapping byte spans
+	Pattern    *regexp.Regexp
+	Validate   func(match string) bool
+}
+
+// Engine holds a compiled set of detection rules and is safe for concurrent use across goroutines.
+type Engine struct {
+	rules []Rule
+}
+
+// DefaultEngine constructs the built-in PII & Secret detection engine (8 high-precision rules).
+func DefaultEngine() *Engine {
+	rules := []Rule{
+		{
+			ID:         "PII001",
+			Name:       "credit-card-pan",
+			Category:   CategoryFinancial,
+			Confidence: "high",
+			Priority:   100,
+			// Matches 13-19 digit card numbers optionally grouped by spaces or hyphens (always ends on a digit).
+			Pattern:  regexp.MustCompile(`\b\d(?:[ -]?\d){12,18}\b`),
+			Validate: IsValidLuhn,
+		},
+		{
+			ID:         "PII002",
+			Name:       "iban-account",
+			Category:   CategoryFinancial,
+			Confidence: "high",
+			Priority:   95,
+			// Matches EU/UK/MENA IBANs with optional 4-char grouping spaces.
+			Pattern:  regexp.MustCompile(`\b[A-Z]{2}\d{2}(?:[ -]?[A-Z0-9]{4}){2,7}(?:[ -]?[A-Z0-9]{1,4})?\b`),
+			Validate: IsValidIBAN,
+		},
+		{
+			ID:         "PII003",
+			Name:       "email-address",
+			Category:   CategoryPII,
+			Confidence: "high",
+			Priority:   90,
+			Pattern:    regexp.MustCompile(`\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b`),
+			Validate: func(m string) bool {
+				low := strings.ToLower(m)
+				// Skip already-pseudonymized placeholder domains so re-scanning is idempotent.
+				return !strings.HasSuffix(low, ".invalid") && !strings.HasSuffix(low, "@example.com")
+			},
+		},
+		{
+			ID:         "PII004",
+			Name:       "egyptian-national-id",
+			Category:   CategoryPII,
+			Confidence: "high",
+			Priority:   85,
+			Pattern:    regexp.MustCompile(`\b[23]\d{13}\b`),
+			Validate:   IsValidEgyptianNID,
+		},
+		{
+			ID:         "PII005",
+			Name:       "phone-number",
+			Category:   CategoryPII,
+			Confidence: "medium",
+			Priority:   60,
+			// International E.164 (+20, +44, +49, +966, +971, +1, etc.) OR local Egyptian mobile (010/011/012/015).
+			Pattern: regexp.MustCompile(`(?:\+(?:20|44|49|33|31|34|39|966|971|965|974|1)[ -]?(?:\d[ -]?){8,11}\d|\b01[0125]\d{8}\b)`),
+			Validate: func(m string) bool {
+				digits := 0
+				for _, r := range m {
+					if r >= '0' && r <= '9' {
+						digits++
+					}
+				}
+				return digits >= 10 && digits <= 15
+			},
+		},
+		{
+			ID:         "PII006",
+			Name:       "aws-access-key",
+			Category:   CategorySecret,
+			Confidence: "high",
+			Priority:   95,
+			Pattern:    regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`),
+			Validate: func(m string) bool {
+				return IsLikelyRealSecret(m, 3.2)
+			},
+		},
+		{
+			ID:         "PII007",
+			Name:       "jwt-token",
+			Category:   CategorySecret,
+			Confidence: "high",
+			Priority:   98,
+			Pattern:    regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{10,}\b`),
+			Validate:   nil,
+		},
+		{
+			ID:         "PII008",
+			Name:       "api-secret-token",
+			Category:   CategorySecret,
+			Confidence: "high",
+			Priority:   92,
+			// Stripe live keys, GitHub PATs, Google API keys, OpenAI-style sk- keys.
+			Pattern: regexp.MustCompile(`\b(?:sk_live_[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AIza[0-9A-Za-z\-_]{35})\b`),
+			Validate: func(m string) bool {
+				return IsLikelyRealSecret(m, 3.5)
+			},
+		},
+	}
+	return &Engine{rules: rules}
+}
+
+// Rules returns a read-only copy of registered rules (useful for `piism rules` CLI output).
+func (e *Engine) Rules() []Rule {
+	out := make([]Rule, len(e.rules))
+	copy(out, e.rules)
+	return out
+}
+
+// Scan inspects a single text chunk (cell, JSON string, or log line) and returns
+// non-overlapping, verified Findings sorted by Start offset.
+func (e *Engine) Scan(text string) []Finding {
+	if len(text) == 0 {
+		return nil
+	}
+
+	type candidate struct {
+		finding  Finding
+		priority int
+	}
+
+	var candidates []candidate
+
+	for _, rule := range e.rules {
+		matches := rule.Pattern.FindAllStringIndex(text, -1)
+		for _, loc := range matches {
+			start, end := loc[0], loc[1]
+			raw := text[start:end]
+			if rule.Validate != nil && !rule.Validate(raw) {
+				continue
+			}
+			candidates = append(candidates, candidate{
+				finding: Finding{
+					RuleID:     rule.ID,
+					RuleName:   rule.Name,
+					Category:   rule.Category,
+					Value:      raw,
+					Start:      start,
+					End:        end,
+					Confidence: rule.Confidence,
+				},
+				priority: rule.Priority,
+			})
+		}
+	}
+
+	if len(candidates) == 0 {
+		return nil
+	}
+
+	// Resolve overlapping matches: prefer higher priority, then longer span.
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].priority != candidates[j].priority {
+			return candidates[i].priority > candidates[j].priority
+		}
+		lenI := candidates[i].finding.End - candidates[i].finding.Start
+		lenJ := candidates[j].finding.End - candidates[j].finding.Start
+		if lenI != lenJ {
+			return lenI > lenJ
+		}
+		return candidates[i].finding.Start < candidates[j].finding.Start
+	})
+
+	var accepted []Finding
+	for _, c := range candidates {
+		overlaps := false
+		for _, a := range accepted {
+			if c.finding.Start < a.End && c.finding.End > a.Start {
+				overlaps = true
+				break
+			}
+		}
+		if !overlaps {
+			accepted = append(accepted, c.finding)
+		}
+	}
+
+	// Sort final output left-to-right by Start offset (crucial for surgical replacement in Session 4).
+	sort.Slice(accepted, func(i, j int) bool {
+		return accepted[i].Start < accepted[j].Start
+	})
+	return accepted
+}

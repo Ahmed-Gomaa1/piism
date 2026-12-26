@@ -1,0 +1,210 @@
+package reader
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/csv"
+	"encoding/json"
+	"fmt"
+	"io"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+// Field represents one named text value extracted from a row (CSV cell, nested JSON path, or log line).
+type Field struct {
+	Column string
+	Value  string
+}
+
+// Record represents a single streamed row/line in memory at a time (O(1) memory).
+type Record struct {
+	RowNum int
+	Fields []Field
+}
+
+// Stream is a Go interface satisfied implicitly by any format reader that yields one Record at a time.
+// Returns io.EOF when all records have been consumed.
+type Stream interface {
+	Next() (Record, error)
+}
+
+// DetectFormat determines the input format ("csv", "jsonl", "text") from an explicit flag or file extension.
+func DetectFormat(explicit string, filename string) string {
+	f := strings.ToLower(strings.TrimSpace(explicit))
+	if f != "" && f != "auto" {
+		return f
+	}
+	switch strings.ToLower(filepath.Ext(filename)) {
+	case ".csv", ".tsv":
+		return "csv"
+	case ".jsonl", ".ndjson", ".json":
+		return "jsonl"
+	default:
+		return "text"
+	}
+}
+
+// OpenStream wraps any io.Reader (file on disk, stdin pipe, or in-memory buffer) into a Stream.
+func OpenStream(r io.Reader, format string, filename string) (Stream, error) {
+	resolved := DetectFormat(format, filename)
+	switch resolved {
+	case "csv":
+		return newCSVStream(r)
+	case "jsonl":
+		return newJSONLStream(r), nil
+	case "text", "log":
+		return newTextStream(r), nil
+	default:
+		return nil, fmt.Errorf("unsupported format %q (use auto, csv, jsonl, or text)", format)
+	}
+}
+
+// --- 1. CSV Streaming Reader ---
+
+type csvStream struct {
+	reader  *csv.Reader
+	headers []string
+	rowNum  int
+}
+
+func newCSVStream(r io.Reader) (*csvStream, error) {
+	cr := csv.NewReader(r)
+	cr.FieldsPerRecord = -1 // Allow variable column counts without aborting entire file
+	cr.LazyQuotes = true
+
+	headers, err := cr.Read()
+	if err == io.EOF {
+		return &csvStream{reader: cr}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("reading CSV header: %w", err)
+	}
+	// Strip UTF-8 BOM from first header if present (common in Windows/Excel CSV exports).
+	if len(headers) > 0 {
+		headers[0] = strings.TrimPrefix(headers[0], "\uFEFF")
+	}
+	return &csvStream{
+		reader:  cr,
+		headers: headers,
+		rowNum:  1, // Row 1 was the header
+	}, nil
+}
+
+func (s *csvStream) Next() (Record, error) {
+	row, err := s.reader.Read()
+	if err != nil {
+		return Record{}, err
+	}
+	s.rowNum++
+	fields := make([]Field, 0, len(row))
+	for i, val := range row {
+		colName := fmt.Sprintf("col_%d", i+1)
+		if i < len(s.headers) && strings.TrimSpace(s.headers[i]) != "" {
+			colName = strings.TrimSpace(s.headers[i])
+		}
+		fields = append(fields, Field{Column: colName, Value: val})
+	}
+	return Record{RowNum: s.rowNum, Fields: fields}, nil
+}
+
+// --- 2. JSONL / NDJSON Streaming Reader (supports arbitrarily long lines & nested objects) ---
+
+type jsonlStream struct {
+	br     *bufio.Reader
+	rowNum int
+}
+
+func newJSONLStream(r io.Reader) *jsonlStream {
+	// Using bufio.Reader instead of bufio.Scanner avoids the 64KB token limit crash on wide JSON rows.
+	return &jsonlStream{br: bufio.NewReaderSize(r, 64*1024)}
+}
+
+func (s *jsonlStream) Next() (Record, error) {
+	for {
+		line, err := s.br.ReadBytes('\n')
+		if len(line) == 0 && err == io.EOF {
+			return Record{}, io.EOF
+		}
+		if err != nil && err != io.EOF {
+			return Record{}, err
+		}
+		s.rowNum++
+		trimmed := bytes.TrimSpace(bytes.TrimPrefix(line, []byte("\uFEFF")))
+		if len(trimmed) == 0 {
+			if err == io.EOF {
+				return Record{}, io.EOF
+			}
+			continue
+		}
+
+		var obj any
+		if decErr := json.Unmarshal(trimmed, &obj); decErr != nil {
+			// Fall back to scanning raw line text if one JSON line is malformed.
+			return Record{
+				RowNum: s.rowNum,
+				Fields: []Field{{Column: "$raw", Value: string(trimmed)}},
+			}, nil
+		}
+
+		var fields []Field
+		flattenJSON("", obj, &fields)
+		return Record{RowNum: s.rowNum, Fields: fields}, nil
+	}
+}
+
+// flattenJSON walks nested JSON maps and arrays recursively so PII buried inside nested payloads
+// is reported with its exact field path (e.g. "customer.billing.iban" or "items[0].note").
+func flattenJSON(prefix string, v any, out *[]Field) {
+	switch val := v.(type) {
+	case map[string]any:
+		for k, child := range val {
+			nextPath := k
+			if prefix != "" {
+				nextPath = prefix + "." + k
+			}
+			flattenJSON(nextPath, child, out)
+		}
+	case []any:
+		for i, child := range val {
+			nextPath := fmt.Sprintf("%s[%d]", prefix, i)
+			flattenJSON(nextPath, child, out)
+		}
+	case string:
+		*out = append(*out, Field{Column: prefix, Value: val})
+	case float64:
+		// Preserve exact integer representation for numeric IDs/cards stored as JSON numbers.
+		*out = append(*out, Field{Column: prefix, Value: strconv.FormatFloat(val, 'f', -1, 64)})
+	}
+}
+
+// --- 3. Raw Text / Log Streaming Reader ---
+
+type textStream struct {
+	br     *bufio.Reader
+	rowNum int
+}
+
+func newTextStream(r io.Reader) *textStream {
+	return &textStream{br: bufio.NewReaderSize(r, 64*1024)}
+}
+
+func (s *textStream) Next() (Record, error) {
+	line, err := s.br.ReadString('\n')
+	if len(line) == 0 && err == io.EOF {
+		return Record{}, io.EOF
+	}
+	if err != nil && err != io.EOF {
+		return Record{}, err
+	}
+	s.rowNum++
+	cleaned := strings.TrimRight(line, "\r\n")
+	if s.rowNum == 1 {
+		cleaned = strings.TrimPrefix(cleaned, "\uFEFF")
+	}
+	return Record{
+		RowNum: s.rowNum,
+		Fields: []Field{{Column: "line", Value: cleaned}},
+	}, nil
+}
