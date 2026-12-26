@@ -1,26 +1,51 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="piism logo">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="piism prism logo">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#0f172a"/>
-      <stop offset="100%" stop-color="#1e293b"/>
+    <linearGradient id="cardBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#090d16"/>
+      <stop offset="100%" stop-color="#131c31"/>
     </linearGradient>
-    <linearGradient id="prism" x1="0" y1="0" x2="1" y2="1">
+    <linearGradient id="inBeam" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#f43f5e" stop-opacity="0.25"/>
+      <stop offset="100%" stop-color="#fb7185"/>
+    </linearGradient>
+    <linearGradient id="outBeamTop" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0%" stop-color="#38bdf8"/>
-      <stop offset="55%" stop-color="#6366f1"/>
-      <stop offset="100%" stop-color="#10b981"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.2"/>
     </linearGradient>
-    <linearGradient id="facet" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.32"/>
-      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.02"/>
+    <linearGradient id="outBeamMid" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#10b981"/>
+      <stop offset="100%" stop-color="#34d399" stop-opacity="0.3"/>
+    </linearGradient>
+    <linearGradient id="outBeamBot" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#818cf8"/>
+      <stop offset="100%" stop-color="#818cf8" stop-opacity="0.2"/>
+    </linearGradient>
+    <linearGradient id="prismFill" x1="0.2" y1="0" x2="0.8" y2="1">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.32"/>
+      <stop offset="55%" stop-color="#6366f1" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#10b981" stop-opacity="0.34"/>
+    </linearGradient>
+    <linearGradient id="prismStroke" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#7dd3fc"/>
+      <stop offset="50%" stop-color="#818cf8"/>
+      <stop offset="100%" stop-color="#34d399"/>
     </linearGradient>
   </defs>
-  <rect width="64" height="64" rx="14" fill="url(#bg)"/>
-  <!-- Faceted Prism Shield -->
-  <path d="M32 10 L51 18 V32 C51 43.5 42.8 51.5 32 55 C21.2 51.5 13 43.5 13 32 V18 Z" fill="url(#prism)"/>
-  <path d="M32 10 L51 18 V32 C51 43.5 42.8 51.5 32 55 Z" fill="url(#facet)"/>
-  <!-- Inner Redaction Bars + Check -->
-  <rect x="21" y="24" width="22" height="4" rx="2" fill="#0f172a" fill-opacity="0.85"/>
-  <rect x="21" y="31" width="14" height="4" rx="2" fill="#0f172a" fill-opacity="0.85"/>
-  <circle cx="40.5" cy="39" r="6.5" fill="#10b981" stroke="#0f172a" stroke-width="2"/>
-  <path d="M37.7 39.1 L39.6 41 L43.4 37.1" fill="none" stroke="#ffffff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Rounded Obsidian Base -->
+  <rect x="1" y="1" width="62" height="62" rx="14" fill="url(#cardBg)" stroke="#1e293b" stroke-width="1.5"/>
+
+  <!-- Incoming Raw PII Beam (left, coral-red) -->
+  <path d="M5 37 L23 32" stroke="url(#inBeam)" stroke-width="3.2" stroke-linecap="round"/>
+
+  <!-- Outgoing Masked Safe Streams (right, cyan / emerald / indigo) -->
+  <path d="M40 29 L59 22" stroke="url(#outBeamTop)" stroke-width="2.6" stroke-linecap="round"/>
+  <path d="M41.5 33 L59 33" stroke="url(#outBeamMid)" stroke-width="3.2" stroke-linecap="round"/>
+  <path d="M40 37 L59 44" stroke="url(#outBeamBot)" stroke-width="2.6" stroke-linecap="round"/>
+
+  <!-- Center Crystalline Prism Triangle -->
+  <polygon points="32,12 49,47 15,47" fill="url(#prismFill)" stroke="url(#prismStroke)" stroke-width="2.4" stroke-linejoin="round"/>
+  <!-- Internal Glass Facet Line -->
+  <polygon points="32,12 49,47 32,47" fill="#ffffff" fill-opacity="0.07"/>
+  <line x1="23.5" y1="32" x2="41" y2="33" stroke="#e2e8f0" stroke-opacity="0.65" stroke-width="1.6" stroke-linecap="round"/>
 </svg>
