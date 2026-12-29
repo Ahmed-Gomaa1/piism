@@ -169,6 +169,38 @@ Filter at runtime with `--only PII001,PII002` or `--exclude PII014`.
     sarif_file: piism.sarif
 ```
 
+## Architecture
+
+Data flows through five decoupled layers with no shared mutable state across workers:
+
+```text
+cmd/piism          CLI parsing, env-only key loading (PIISM_KEY), exit codes (0/1/2)
+    │
+    ▼
+internal/source    Local files, Postgres (read-only), S3/GCS/Azure (HTTP 206 Range + ETag)
+internal/reader    Unified Stream interface (CSV ReuseRecord, JSONL >64KB, Parquet row groups)
+    │
+    ▼
+internal/engine    Bounded goroutine worker pool, .gz streaming, piism.yaml policy & --sample
+    │
+    ▼
+internal/detector  Arabic/Persian digit map -> O(1) fuzz-verified preCheck -> regex + math guards
+    │
+    ├──► internal/report   SARIF 2.1.0, Markdown & offline HTML compliance reports
+    └──► internal/masker   Canonicalize -> 128-bit HMAC-SHA256 -> surgical UTF-8 / Parquet 50K RG write
+```
+
+| Package | Responsibility |
+| :--- | :--- |
+| `cmd/piism` | Subcommands (`scan`, `mask`, `init`, `rules`, `version`) and flag handling |
+| `internal/source` | Pure-Go AWS SigV4, GCS, Azure Blob, HTTP Range `io.ReaderAt`, and read-only Postgres sampler |
+| `internal/reader` | Streaming row readers (`CSV`, nested `JSONL`, `Text`, schema-aware `Parquet`) |
+| `internal/engine` | Concurrent file worker pool, column header capture, deterministic report sorting |
+| `internal/detector` | 14 built-in rules, stack-allocated Luhn/IBAN validators, Arabic/Persian digit offset mapping |
+| `internal/masker` | Join-safe canonicalization, 128-bit HMAC pseudonymization, schema-preserving Parquet writer |
+| `internal/config` | `piism.yaml` loader, custom regex compilation, English/Arabic KYC column-name heuristics |
+| `internal/report` | SARIF 2.1.0 and XSS-escaped HTML/Markdown compliance audit generators |
+
 ## Performance
 
 Median across 3 single-file CLI runs measured on `v0.7.0` (core scan/mask path unchanged in `v0.8.0`) on `Intel Core i7-7820HQ @ 2.90 GHz` (4-column synthetic banking datasets, all 14 built-in rules active):
