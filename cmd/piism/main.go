@@ -20,7 +20,7 @@ import (
 	"github.com/Ahmed-Gomaa1/piism/internal/report"
 )
 
-const version = "0.5.0"
+const version = "0.6.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -49,11 +49,11 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Print(`piism — Streaming PII Scanner & Join-Safe Anonymizer (GDPR / PCI-DSS)
+	fmt.Print(`piism — Offline-First Streaming PII Scanner & Join-Safe Pseudonymizer (GDPR / PCI-DSS / Egypt Law 151)
 
 Usage:
   piism scan [flags] <file|dir|s3://|gs://|az://|postgres://|->   Scan local files, Parquet, Cloud, or Postgres
-  piism mask [flags] <file|->                                     Mask PII in-stream (CSV/JSONL/Parquet/Text/.gz)
+  piism mask [flags] <file|->                                     Pseudonymize PII in-stream (CSV/JSONL/Parquet/Text/.gz)
   piism init [flags]                                              Create a starter piism.yaml governance policy
   piism rules [flags]                                             List built-in + custom rules
   piism version                                                   Show version
@@ -62,7 +62,7 @@ Examples:
   piism scan examples/
   piism scan --sample 1000 s3://my-bucket/staging/users.parquet
   piism scan --sample 500 --table public.customers postgres://ro_user:pass@host:5432/db
-  piism mask --mode hmac --salt-env PIISM_SALT -o safe.parquet users.parquet
+  piism mask --mode hmac --key-env PIISM_KEY -o safe.parquet users.parquet
   piism init
 `)
 }
@@ -234,8 +234,10 @@ func runMask(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer)
 	formatFlag := fsFlags.String("format", "auto", "Input format: auto, csv, jsonl, parquet, text")
 	cfgFlag := fsFlags.String("config", "", "Path to piism.yaml policy file (auto-detected if present)")
 	outPath := fsFlags.String("o", "", "Output file path (defaults to stdout for Unix piping)")
-	saltEnv := fsFlags.String("salt-env", "PIISM_SALT", "Environment variable holding the secret HMAC salt")
-	saltFlag := fsFlags.String("salt", "", "Inline HMAC salt (prefer --salt-env so secrets stay out of shell history)")
+	keyEnv := fsFlags.String("key-env", "PIISM_KEY", "Environment variable holding the HMAC-SHA256 secret key (falls back to PIISM_SALT)")
+	keyFlag := fsFlags.String("key", "", "Inline HMAC-SHA256 secret key (prefer --key-env so secrets stay out of shell history)")
+	saltEnv := fsFlags.String("salt-env", "", "Deprecated alias for --key-env")
+	saltFlag := fsFlags.String("salt", "", "Deprecated alias for --key")
 	onlyFlag := fsFlags.String("only", "", "Comma-separated rule IDs to mask (e.g. PII001,PII003)")
 	excludeFlag := fsFlags.String("exclude", "", "Comma-separated rule IDs to skip (e.g. PII014)")
 
@@ -249,9 +251,19 @@ func runMask(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer)
 		return 2
 	}
 
-	salt := *saltFlag
-	if salt == "" {
-		salt = os.Getenv(*saltEnv)
+	secretKey := *keyFlag
+	if secretKey == "" {
+		secretKey = *saltFlag
+	}
+	if secretKey == "" && *saltEnv != "" {
+		secretKey = os.Getenv(*saltEnv)
+	}
+	if secretKey == "" {
+		secretKey = os.Getenv(*keyEnv)
+	}
+	if secretKey == "" && *keyEnv == "PIISM_KEY" {
+		// Backwards compatibility for existing scripts using PIISM_SALT.
+		secretKey = os.Getenv("PIISM_SALT")
 	}
 
 	eng, cfg, err := buildEngineFromConfig(*cfgFlag, *onlyFlag, *excludeFlag)
@@ -260,7 +272,7 @@ func runMask(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer)
 		return 2
 	}
 
-	m, err := masker.New(eng, masker.Mode(strings.ToLower(*modeFlag)), salt)
+	m, err := masker.New(eng, masker.Mode(strings.ToLower(*modeFlag)), secretKey)
 	if err != nil {
 		fmt.Fprintf(stderr, "Error: %v\n", err)
 		return 2

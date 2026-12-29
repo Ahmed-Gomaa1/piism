@@ -25,7 +25,7 @@
   <circle cx="24" cy="22" r="5.5" fill="#ef4444"/>
   <circle cx="42" cy="22" r="5.5" fill="#f59e0b"/>
   <circle cx="60" cy="22" r="5.5" fill="#10b981"/>
-  <text x="440" y="26" text-anchor="middle" class="title">piism — Streaming GDPR / PCI-DSS Scanner &amp; Join-Safe Masker (Go · 3.2 MB Static Binary)</text>
+  <text x="440" y="26" text-anchor="middle" class="title">piism — Offline Banking PII Scanner &amp; 128-bit Join-Safe Pseudonymizer (Pure Go)</text>
 
   <!-- Step 1: piism scan -->
   <text x="24" y="68" class="mono" fill="#38bdf8">$ piism scan examples/</text>
@@ -44,13 +44,13 @@
 
   <!-- Step 2: piism mask -->
   <line x1="24" y1="246" x2="854" y2="246" stroke="#1e293b" stroke-dasharray="4 4"/>
-  <text x="24" y="272" class="mono" fill="#38bdf8">$ PIISM_SALT="$STAGING_KEY" piism mask --mode hmac -o safe.csv examples/transactions.csv</text>
+  <text x="24" y="272" class="mono" fill="#38bdf8">$ PIISM_KEY="$STAGING_KEY" piism mask --mode hmac -o safe.csv examples/transactions.csv</text>
   <text x="24" y="294" class="mono" fill="#94a3b8">[MASKED] mode=hmac format=csv rows=3 tokens_masked=6 duration=2ms</text>
 
   <!-- Diff Preview Box -->
   <rect x="24" y="306" width="832" height="54" rx="8" fill="#0f172a" stroke="#1e293b"/>
   <text x="38" y="327" class="mono" fill="#f87171">- TX-1003, sara@fintech.de, "Card 4532-0151-1283-0366 phone 01012345678 NID 30105150101234"</text>
-  <text x="38" y="348" class="mono" fill="#34d399">+ TX-1003, u_99693be08f@anon.invalid, "Card CARD_8ecd50c5b68f phone PHONE_bdcabebfced0 NID NID_e63e06f896d1"</text>
+  <text x="38" y="348" class="mono" fill="#34d399">+ TX-1003, u_99693be08f...a4c2@anon.invalid, "Card CARD_8ecd...68f phone PHONE_bdca...ed0 NID NID_e63e...6d1"</text>
 
   <!-- Step 3: Re-scan OK -->
   <text x="24" y="388" class="mono" fill="#38bdf8">$ piism scan safe.csv</text>
@@ -61,13 +61,13 @@
   <text x="101" y="413" text-anchor="middle" class="pill" fill="#38bdf8">14 Math-Validated Rules</text>
 
   <rect x="190" y="399" width="160" height="20" rx="10" fill="#1e293b"/>
-  <text x="270" y="413" text-anchor="middle" class="pill" fill="#34d399">JOINs Preserved (HMAC)</text>
+  <text x="270" y="413" text-anchor="middle" class="pill" fill="#34d399">128-bit Join-Safe HMAC</text>
 
   <rect x="361" y="399" width="150" height="20" rx="10" fill="#1e293b"/>
-  <text x="436" y="413" text-anchor="middle" class="pill" fill="#a78bfa">0 External Dependencies</text>
+  <text x="436" y="413" text-anchor="middle" class="pill" fill="#a78bfa">Air-Gapped Static Binary</text>
 
   <rect x="522" y="399" width="160" height="20" rx="10" fill="#1e293b"/>
-  <text x="602" y="413" text-anchor="middle" class="pill" fill="#fbbf24">38K+ rows/sec · O(1) RAM</text>
+  <text x="602" y="413" text-anchor="middle" class="pill" fill="#fbbf24">90K rows/s · 29 MB RAM</text>
 
   <rect x="693" y="399" width="163" height="20" rx="10" fill="#1e293b"/>
   <text x="774" y="413" text-anchor="middle" class="pill" fill="#f472b6">SARIF 2.1.0 + .gz Native</text>

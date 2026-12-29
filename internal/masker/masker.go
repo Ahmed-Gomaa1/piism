@@ -35,7 +35,7 @@ type Stats struct {
 type Masker struct {
 	engine *detector.Engine
 	mode   Mode
-	salt   []byte
+	key    []byte
 	policy *config.Config
 }
 
@@ -45,23 +45,23 @@ func (m *Masker) WithPolicy(cfg *config.Config) *Masker {
 	return m
 }
 
-// New constructs a Masker. When mode is ModeHMAC, a non-empty secret salt is required
+// New constructs a Masker. When mode is ModeHMAC, a non-empty secret key is required
 // so tokens cannot be reversed by brute-force or rainbow tables.
-func New(engine *detector.Engine, mode Mode, salt string) (*Masker, error) {
+func New(engine *detector.Engine, mode Mode, secretKey string) (*Masker, error) {
 	switch mode {
 	case ModeHMAC:
-		if strings.TrimSpace(salt) == "" {
-			return nil, fmt.Errorf("hmac mode requires a non-empty secret salt (use --salt-env PIISM_SALT)")
+		if strings.TrimSpace(secretKey) == "" {
+			return nil, fmt.Errorf("hmac mode requires a non-empty secret key (use --key-env PIISM_KEY)")
 		}
 	case ModeRedact, ModePartial:
-		// No salt needed.
+		// No secret key needed.
 	default:
 		return nil, fmt.Errorf("unsupported mask mode %q (use hmac, redact, or partial)", mode)
 	}
 	return &Masker{
 		engine: engine,
 		mode:   mode,
-		salt:   []byte(salt),
+		key:    []byte(secretKey),
 	}, nil
 }
 
@@ -89,8 +89,11 @@ func (m *Masker) MaskField(column string, text string) (string, int) {
 			}
 			return text[:2] + "****" + text[n-2:], 1
 		case ModeHMAC:
-			norm := strings.ToLower(strings.TrimSpace(text))
-			return "FIELD_" + m.hmacHex("FORCE_"+strings.ToUpper(column), norm), 1
+			// Use a column-independent "FORCE" domain and collapsed lowercase whitespace so
+			// equivalent values across differently named columns (e.g. users.customer_name vs
+			// orders.buyer_name) produce the exact same pseudonym for cross-table JOINs.
+			norm := strings.Join(strings.Fields(strings.ToLower(text)), " ")
+			return "FIELD_" + m.hmacHex("FORCE", norm), 1
 		}
 	}
 	return m.MaskString(text)
@@ -155,16 +158,33 @@ func (m *Masker) transform(f detector.Finding) string {
 }
 
 // normalizeForJoin canonicalizes values before hashing so minor formatting differences
-// (e.g., uppercase emails or spaced IBANs/cards) still hash to the EXACT same token for JOINs.
+// (e.g., uppercase emails, spaced IBANs/cards, or local vs E.164 Egyptian phone numbers)
+// still hash to the EXACT same token for JOINs.
 func normalizeForJoin(ruleID string, val string) string {
 	trimmed := strings.TrimSpace(val)
 	switch ruleID {
 	case "PII003": // Email: case-insensitive
 		return strings.ToLower(trimmed)
-	case "PII001", "PII002", "PII005", "PII009": // Card, IBAN, Phone, UK NINO: strip spaces and hyphens
+	case "PII001", "PII002", "PII009": // Card, IBAN, UK NINO: strip spaces and hyphens
 		s := strings.ReplaceAll(trimmed, " ", "")
 		s = strings.ReplaceAll(s, "-", "")
 		return strings.ToUpper(s)
+	case "PII005": // Phone: strip formatting and canonicalize local Egyptian mobile (010/011/012/015) & 00-prefix to E.164
+		var b strings.Builder
+		b.Grow(len(trimmed))
+		for i := 0; i < len(trimmed); i++ {
+			c := trimmed[i]
+			if (c >= '0' && c <= '9') || (c == '+' && b.Len() == 0) {
+				b.WriteByte(c)
+			}
+		}
+		s := b.String()
+		if strings.HasPrefix(s, "00") && len(s) >= 12 {
+			s = "+" + s[2:]
+		} else if len(s) == 11 && s[0] == '0' && s[1] == '1' && (s[2] == '0' || s[2] == '1' || s[2] == '2' || s[2] == '5') {
+			s = "+20" + s[1:]
+		}
+		return s
 	case "PII011": // SWIFT/BIC: uppercase
 		return strings.ToUpper(trimmed)
 	default:
@@ -172,46 +192,47 @@ func normalizeForJoin(ruleID string, val string) string {
 	}
 }
 
-// hmacHex computes HMAC-SHA256(salt, ruleID + ":" + normalizedValue) and returns the first 12 hex chars.
+// hmacHex computes HMAC-SHA256(key, ruleID + ":" + normalizedValue) and returns the first 32 hex chars (128 bits).
+// 128-bit truncation keeps Birthday Paradox collision probability below 1.5e-25 even at 10M distinct values.
 // Prefixing ruleID domain-separates hashes across different PII types.
 func (m *Masker) hmacHex(ruleID string, normalized string) string {
-	mac := hmac.New(sha256.New, m.salt)
+	mac := hmac.New(sha256.New, m.key)
 	mac.Write([]byte(ruleID))
 	mac.Write([]byte(":"))
 	mac.Write([]byte(normalized))
-	return hex.EncodeToString(mac.Sum(nil))[:12]
+	return hex.EncodeToString(mac.Sum(nil))[:32]
 }
 
-// formatPreservingToken outputs schema-friendly pseudonyms that pass downstream validators
-// (e.g. valid email shape using RFC 2606 .invalid) while never re-triggering PII rules.
-func formatPreservingToken(ruleID string, hex12 string) string {
+// formatPreservingToken outputs schema-friendly 128-bit pseudonyms that pass downstream validators
+// (e.g. RFC 5321 valid email shape using RFC 2606 .invalid) while never re-triggering PII rules.
+func formatPreservingToken(ruleID string, hex32 string) string {
 	switch ruleID {
 	case "PII003":
-		return fmt.Sprintf("u_%s@anon.invalid", hex12[:10])
+		return fmt.Sprintf("u_%s@anon.invalid", hex32)
 	case "PII001":
-		return "CARD_" + hex12
+		return "CARD_" + hex32
 	case "PII002":
-		return "IBAN_" + hex12
+		return "IBAN_" + hex32
 	case "PII004":
-		return "NID_" + hex12
+		return "NID_" + hex32
 	case "PII005":
-		return "PHONE_" + hex12
+		return "PHONE_" + hex32
 	case "PII009":
-		return "NINO_" + hex12
+		return "NINO_" + hex32
 	case "PII010":
-		return "SSN_" + hex12
+		return "SSN_" + hex32
 	case "PII011":
-		return "BIC_" + hex12
+		return "BIC_" + hex32
 	case "PII013":
-		return "DBURI_" + hex12
+		return "DBURI_" + hex32
 	case "PII014":
-		return "IP_" + hex12
+		return "IP_" + hex32
 	default:
-		return "SECRET_" + hex12
+		return "SECRET_" + hex32
 	}
 }
 
-// MaskCSV streams a CSV file row by row (O(1) RAM), keeping headers intact and masking cell values.
+// MaskCSV streams a CSV file row by row with bounded memory, keeping headers intact and masking cell values.
 func (m *Masker) MaskCSV(r io.Reader, w io.Writer) (Stats, error) {
 	cr := csv.NewReader(r)
 	cr.FieldsPerRecord = -1
@@ -233,6 +254,13 @@ func (m *Masker) MaskCSV(r io.Reader, w io.Writer) (Stats, error) {
 		return stats, err
 	}
 
+	// Copy and trim header names once before enabling ReuseRecord on cr.
+	colNames := make([]string, len(header))
+	for i, h := range header {
+		colNames[i] = strings.TrimSpace(h)
+	}
+	cr.ReuseRecord = true
+
 	for {
 		row, err := cr.Read()
 		if err == io.EOF {
@@ -244,8 +272,8 @@ func (m *Masker) MaskCSV(r io.Reader, w io.Writer) (Stats, error) {
 		stats.RowsProcessed++
 		for i, cell := range row {
 			colName := ""
-			if i < len(header) {
-				colName = strings.TrimSpace(header[i])
+			if i < len(colNames) {
+				colName = colNames[i]
 			}
 			masked, count := m.MaskField(colName, cell)
 			row[i] = masked

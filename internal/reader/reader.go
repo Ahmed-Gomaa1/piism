@@ -87,9 +87,20 @@ func newCSVStream(r io.Reader) (*csvStream, error) {
 	if len(headers) > 0 {
 		headers[0] = strings.TrimPrefix(headers[0], "\uFEFF")
 	}
+	// Copy and normalize header names once before enabling ReuseRecord on cr.
+	cleanHeaders := make([]string, len(headers))
+	for i, h := range headers {
+		trimmed := strings.TrimSpace(h)
+		if trimmed == "" {
+			trimmed = fmt.Sprintf("col_%d", i+1)
+		}
+		cleanHeaders[i] = trimmed
+	}
+	cr.ReuseRecord = true
+
 	return &csvStream{
 		reader:  cr,
-		headers: headers,
+		headers: cleanHeaders,
 		rowNum:  1, // Row 1 was the header
 	}, nil
 }
@@ -100,13 +111,15 @@ func (s *csvStream) Next() (Record, error) {
 		return Record{}, err
 	}
 	s.rowNum++
-	fields := make([]Field, 0, len(row))
+	fields := make([]Field, len(row))
 	for i, val := range row {
-		colName := fmt.Sprintf("col_%d", i+1)
-		if i < len(s.headers) && strings.TrimSpace(s.headers[i]) != "" {
-			colName = strings.TrimSpace(s.headers[i])
+		colName := ""
+		if i < len(s.headers) {
+			colName = s.headers[i]
+		} else {
+			colName = fmt.Sprintf("col_%d", i+1)
 		}
-		fields = append(fields, Field{Column: colName, Value: val})
+		fields[i] = Field{Column: colName, Value: val}
 	}
 	return Record{RowNum: s.rowNum, Fields: fields}, nil
 }

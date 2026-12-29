@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"encoding/csv"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/Ahmed-Gomaa1/piism/internal/config"
 	"github.com/Ahmed-Gomaa1/piism/internal/detector"
 )
 
@@ -120,6 +122,118 @@ func TestRedactAndPartialModes(t *testing.T) {
 func TestHMACRequiresSalt(t *testing.T) {
 	eng := detector.DefaultEngine()
 	if _, err := New(eng, ModeHMAC, ""); err == nil {
-		t.Errorf("expected error when hmac mode is created without salt")
+		t.Errorf("expected error when hmac mode is created without secret key")
+	}
+}
+
+func Test128BitTokenStrengthAndIdempotency(t *testing.T) {
+	eng := detector.DefaultEngine()
+	m, err := New(eng, ModeHMAC, "bank-128bit-secret-key-2026")
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+
+	// Verify every token carries a full 32-hex-char (128-bit) digest.
+	emailTok, _ := m.MaskString("ahmed@nbk.com")
+	if !strings.HasPrefix(emailTok, "u_") || !strings.HasSuffix(emailTok, "@anon.invalid") {
+		t.Fatalf("unexpected email token format: %q", emailTok)
+	}
+	emailHex := strings.TrimSuffix(strings.TrimPrefix(emailTok, "u_"), "@anon.invalid")
+	if len(emailHex) != 32 {
+		t.Errorf("expected 32-hex (128-bit) email digest, got %d chars (%q)", len(emailHex), emailHex)
+	}
+
+	checks := []struct {
+		input  string
+		prefix string
+	}{
+		{"4532-0151-1283-0366", "CARD_"},
+		{"EG380019000500000000263180002", "IBAN_"},
+		{"30105150101234", "NID_"},
+		{"01012345678", "PHONE_"},
+	}
+	for _, tc := range checks {
+		tok, cnt := m.MaskString(tc.input)
+		if cnt != 1 || !strings.HasPrefix(tok, tc.prefix) {
+			t.Fatalf("input %q -> got %q (cnt=%d), want prefix %q", tc.input, tok, cnt, tc.prefix)
+		}
+		digest := strings.TrimPrefix(tok, tc.prefix)
+		if len(digest) != 32 {
+			t.Errorf("input %q -> expected 32-hex (128-bit) digest, got %d (%q)", tc.input, len(digest), digest)
+		}
+	}
+
+	// Verify 1,000 distinct emails produce 1,000 unique tokens AND 0 leaks on re-scan (100% idempotent).
+	seen := make(map[string]bool, 1000)
+	for i := 0; i < 1000; i++ {
+		raw := fmt.Sprintf("customer.%d@bank-eg.com", i)
+		tok, cnt := m.MaskString(raw)
+		if cnt != 1 {
+			t.Fatalf("expected 1 match for %q, got %d", raw, cnt)
+		}
+		if seen[tok] {
+			t.Fatalf("unexpected collision on %q -> %q", raw, tok)
+		}
+		seen[tok] = true
+		if leaks := eng.Scan(tok); len(leaks) != 0 {
+			t.Fatalf("masked token %q re-triggered detector: %+v", tok, leaks)
+		}
+	}
+}
+
+func TestCanonicalizationEgyptianPhonesAndForceMaskCrossTableJoin(t *testing.T) {
+	cfg, err := config.Parse([]byte(`
+force_mask_columns:
+  - customer_name
+  - buyer_name
+`))
+	if err != nil {
+		t.Fatalf("config.Parse failed: %v", err)
+	}
+
+	eng := detector.DefaultEngine()
+	m, err := New(eng, ModeHMAC, "canonical-join-key-2026")
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+	m.WithPolicy(cfg)
+
+	// 1. All Egyptian phone representations must canonicalize to +201012345678 -> IDENTICAL 128-bit token!
+	phoneVariants := []string{
+		"01012345678",
+		"010-1234-5678",
+		"010 1234 5678",
+		"+201012345678",
+		"+20 10-1234-5678",
+		"+20 10 1234 5678",
+	}
+	var wantPhoneTok string
+	for i, variant := range phoneVariants {
+		tok, cnt := m.MaskString(variant)
+		if cnt != 1 {
+			t.Fatalf("phone variant %q was not detected (cnt=%d, out=%q)", variant, cnt, tok)
+		}
+		if i == 0 {
+			wantPhoneTok = tok
+		} else if tok != wantPhoneTok {
+			t.Errorf("Egyptian phone JOIN broken! %q -> %q, want %q", variant, tok, wantPhoneTok)
+		}
+	}
+	// Verify direct 0020 international prefix normalization as well.
+	if got := normalizeForJoin("PII005", "0020 10-1234-5678"); got != "+201012345678" {
+		t.Errorf("0020 prefix canonicalization got %q, want +201012345678", got)
+	}
+
+	// 2. force_mask_columns across differently named columns (users.customer_name vs orders.buyer_name) must JOIN!
+	tokUsers, cnt1 := m.MaskField("customer_name", "  Ahmed   Gomaa ")
+	tokOrders, cnt2 := m.MaskField("buyer_name", "ahmed gomaa")
+	if cnt1 != 1 || cnt2 != 1 {
+		t.Fatalf("expected force_mask count=1 for both columns, got %d and %d", cnt1, cnt2)
+	}
+	if tokUsers != tokOrders {
+		t.Errorf("force_mask cross-table JOIN broken! customer_name=%q vs buyer_name=%q", tokUsers, tokOrders)
+	}
+	if len(strings.TrimPrefix(tokUsers, "FIELD_")) != 32 {
+		t.Errorf("expected 32-hex (128-bit) FIELD_ token, got %q", tokUsers)
 	}
 }

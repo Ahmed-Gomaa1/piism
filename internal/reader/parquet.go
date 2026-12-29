@@ -7,19 +7,41 @@ import (
 	"strings"
 
 	"github.com/parquet-go/parquet-go"
+	"github.com/parquet-go/parquet-go/format"
 )
 
-// parquetStream streams Apache Parquet rows in constant-memory batches across all row groups.
+// parquetStream streams Apache Parquet rows in bounded row-group batches across all row groups.
 type parquetStream struct {
-	file      *parquet.File
-	colNames  []string
-	rgIdx     int
-	rows      parquet.Rows
-	buf       []parquet.Row
-	bufPos    int
-	bufLen    int
-	rowNum    int
-	closer    io.Closer
+	file          *parquet.File
+	colNames      []string
+	colSkipBinary []bool
+	rgIdx         int
+	rows          parquet.Rows
+	buf           []parquet.Row
+	bufPos        int
+	bufLen        int
+	rowNum        int
+	closer        io.Closer
+}
+
+func isBinaryNonTextParquetType(typ parquet.Type) bool {
+	if typ == nil {
+		return false
+	}
+	if typ.Kind() == parquet.FixedLenByteArray {
+		return true
+	}
+	if typ.Kind() == parquet.ByteArray {
+		if lt := typ.LogicalType(); lt != nil && lt.Value != nil {
+			switch lt.Value.(type) {
+			case *format.StringType, *format.JsonType, *format.EnumType:
+				return false
+			default:
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // OpenParquetFile opens a local .parquet file as a streaming Record reader.
@@ -53,17 +75,23 @@ func OpenParquetReaderAt(ra io.ReaderAt, size int64) (*parquetStream, error) {
 		return nil, fmt.Errorf("opening parquet metadata: %w", err)
 	}
 
-	cols := pf.Schema().Columns()
+	schema := pf.Schema()
+	cols := schema.Columns()
 	colNames := make([]string, len(cols))
+	colSkipBinary := make([]bool, len(cols))
 	for i, c := range cols {
 		colNames[i] = strings.Join(c, ".")
+		if leaf, ok := schema.Lookup(c...); ok && leaf.Node != nil {
+			colSkipBinary[i] = isBinaryNonTextParquetType(leaf.Node.Type())
+		}
 	}
 
 	return &parquetStream{
-		file:     pf,
-		colNames: colNames,
-		rgIdx:    0,
-		buf:      make([]parquet.Row, 256),
+		file:          pf,
+		colNames:      colNames,
+		colSkipBinary: colSkipBinary,
+		rgIdx:         0,
+		buf:           make([]parquet.Row, 256),
 	}, nil
 }
 
@@ -92,13 +120,16 @@ func (p *parquetStream) Next() (Record, error) {
 					continue
 				}
 				colIdx := val.Column()
+				if colIdx >= 0 && colIdx < len(p.colSkipBinary) && p.colSkipBinary[colIdx] {
+					continue
+				}
 				colName := fmt.Sprintf("col_%d", colIdx+1)
 				if colIdx >= 0 && colIdx < len(p.colNames) {
 					colName = p.colNames[colIdx]
 				}
 				var strVal string
 				switch val.Kind() {
-				case parquet.ByteArray, parquet.FixedLenByteArray:
+				case parquet.ByteArray:
 					strVal = string(val.ByteArray())
 				default:
 					strVal = val.String()

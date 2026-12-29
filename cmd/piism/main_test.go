@@ -67,16 +67,26 @@ func TestCLIEndToEndInitScanMaskParquetAndPolicy(t *testing.T) {
 		t.Fatalf("invalid SARIF output: err=%v", err)
 	}
 
-	// 5. `piism mask --config --mode hmac` masks Parquet -> re-scan exits 0!
+	// 5. `piism mask --config --mode hmac` masks Parquet using primary --key-env -> re-scan exits 0!
 	out.Reset()
 	errBuf.Reset()
-	t.Setenv("PIISM_CLI_SALT", "prod-salt-999")
-	mCode := runMask([]string{"--config", cfgPath, "--mode", "hmac", "--salt-env", "PIISM_CLI_SALT", "-o", pqOut, pqIn}, strings.NewReader(""), &out, &errBuf)
+	t.Setenv("PIISM_CLI_KEY", "prod-secret-key-999")
+	mCode := runMask([]string{"--config", cfgPath, "--mode", "hmac", "--key-env", "PIISM_CLI_KEY", "-o", pqOut, pqIn}, strings.NewReader(""), &out, &errBuf)
 	if mCode != 0 {
 		t.Fatalf("parquet mask failed: code=%d err=%s", mCode, errBuf.String())
 	}
 	if !strings.Contains(errBuf.String(), "format=parquet") {
 		t.Errorf("expected parquet stats on stderr, got: %s", errBuf.String())
+	}
+
+	// Verify backwards compatibility: legacy PIISM_SALT env var still works when PIISM_KEY is unset.
+	out.Reset()
+	errBuf.Reset()
+	t.Setenv("PIISM_KEY", "")
+	t.Setenv("PIISM_SALT", "legacy-salt-key-999")
+	legacyCode := runMask([]string{"--mode", "hmac", "--format", "text", "-"}, strings.NewReader("email ahmed@bank.de\n"), &out, &errBuf)
+	if legacyCode != 0 || !strings.Contains(out.String(), "@anon.invalid") {
+		t.Fatalf("legacy PIISM_SALT fallback failed: code=%d out=%q err=%q", legacyCode, out.String(), errBuf.String())
 	}
 
 	out.Reset()

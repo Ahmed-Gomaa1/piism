@@ -53,28 +53,87 @@ var validEgyptianGovCodes = map[string]bool{
 	"33": true, "34": true, "35": true, "88": true, // 88 = born abroad
 }
 
-// IsValidLuhn verifies a credit/debit card PAN using the Luhn (mod-10) algorithm.
-// Spaces and hyphens are stripped before verification.
-func IsValidLuhn(raw string) bool {
-	var digits []int
-	for _, r := range raw {
-		if r == ' ' || r == '-' {
+// IsValidCardPAN verifies a payment card PAN using both:
+//  1. Official ISO/IEC 7812 IIN/BIN network prefix & length rules (Visa, Mastercard, Amex,
+//     Discover, UnionPay, JCB, Diners Club, Maestro, and Egypt Meeza 5078).
+//  2. Luhn (mod-10) checksum validation (0 heap allocations).
+func IsValidCardPAN(raw string) bool {
+	var digits [19]byte
+	n := 0
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c == ' ' || c == '-' {
 			continue
 		}
-		if r < '0' || r > '9' {
+		if c < '0' || c > '9' || n >= 19 {
 			return false
 		}
-		digits = append(digits, int(r-'0'))
+		digits[n] = c
+		n++
+	}
+	if n < 13 {
+		return false
+	}
+	if !matchesCardNetwork(digits[:n]) {
+		return false
+	}
+	return IsValidLuhn(raw)
+}
+
+func matchesCardNetwork(d []byte) bool {
+	n := len(d)
+	p2 := int(d[0]-'0')*10 + int(d[1]-'0')
+	p3 := p2*10 + int(d[2]-'0')
+	p4 := p3*10 + int(d[3]-'0')
+
+	switch {
+	case d[0] == '4': // Visa
+		return n == 13 || n == 16 || n == 19
+	case (p2 >= 51 && p2 <= 55) || (p4 >= 2221 && p4 <= 2720): // Mastercard
+		return n == 16
+	case p2 == 34 || p2 == 37: // American Express
+		return n == 15
+	case p4 == 6011 || p2 == 62 || p2 == 65 || (p3 >= 644 && p3 <= 649): // Discover / UnionPay
+		return n >= 16 && n <= 19
+	case p4 >= 3528 && p4 <= 3589: // JCB
+		return n >= 16 && n <= 19
+	case p2 == 50 || (p2 >= 56 && p2 <= 58) || p2 == 63 || p2 == 67: // Maestro / Egypt Meeza (5078)
+		return n >= 16 && n <= 19
+	case (p3 >= 300 && p3 <= 305) || p2 == 36 || p2 == 38: // Diners Club
+		return n == 14
+	default:
+		return false
+	}
+}
+
+// IsValidLuhn verifies a credit/debit card PAN using the Luhn (mod-10) algorithm.
+// Spaces and hyphens are stripped before verification using a stack buffer (0 heap allocations).
+func IsValidLuhn(raw string) bool {
+	var digits [19]int
+	count := 0
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c == ' ' || c == '-' {
+			continue
+		}
+		if c < '0' || c > '9' {
+			return false
+		}
+		if count >= 19 {
+			return false
+		}
+		digits[count] = int(c - '0')
+		count++
 	}
 
 	// ISO/IEC 7812 card numbers are between 13 and 19 digits.
-	if len(digits) < 13 || len(digits) > 19 {
+	if count < 13 {
 		return false
 	}
 
 	// Reject all-same digits like 0000-0000-0000-0000 (passes Luhn mathematically, never a real card).
 	allSame := true
-	for i := 1; i < len(digits); i++ {
+	for i := 1; i < count; i++ {
 		if digits[i] != digits[0] {
 			allSame = false
 			break
@@ -86,7 +145,7 @@ func IsValidLuhn(raw string) bool {
 
 	sum := 0
 	doubleNext := false
-	for i := len(digits) - 1; i >= 0; i-- {
+	for i := count - 1; i >= 0; i-- {
 		d := digits[i]
 		if doubleNext {
 			d *= 2
@@ -102,16 +161,31 @@ func IsValidLuhn(raw string) bool {
 
 // IsValidIBAN verifies an International Bank Account Number using:
 //  1. Official country length check (EU + UK + MENA).
-//  2. ISO 7064 MOD-97 checksum computed in O(N) time with O(1) memory (no big.Int needed).
+//  2. ISO 7064 MOD-97 checksum computed in O(N) time with 0 heap allocations.
 func IsValidIBAN(raw string) bool {
-	cleaned := strings.ToUpper(strings.ReplaceAll(strings.ReplaceAll(raw, " ", ""), "-", ""))
-	if len(cleaned) < 15 || len(cleaned) > 34 {
+	var cleaned [34]byte
+	n := 0
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c == ' ' || c == '-' {
+			continue
+		}
+		if c >= 'a' && c <= 'z' {
+			c -= 'a' - 'A'
+		}
+		if n >= 34 {
+			return false
+		}
+		cleaned[n] = c
+		n++
+	}
+	if n < 15 {
 		return false
 	}
 
-	country := cleaned[:2]
+	country := string(cleaned[:2])
 	expectedLen, knownCountry := ibanCountryLengths[country]
-	if !knownCountry || len(cleaned) != expectedLen {
+	if !knownCountry || n != expectedLen {
 		return false
 	}
 
@@ -120,15 +194,19 @@ func IsValidIBAN(raw string) bool {
 		return false
 	}
 
-	// ISO 7064 step: move first 4 chars to the end, expand letters A=10..Z=35, compute mod 97.
-	rearranged := cleaned[4:] + cleaned[:4]
+	// ISO 7064 step: evaluate positions 4..n-1 followed by 0..3 mod 97 without string concatenation.
 	remainder := 0
-	for _, r := range rearranged {
+	for idx := 0; idx < n; idx++ {
+		pos := idx + 4
+		if pos >= n {
+			pos -= n
+		}
+		c := cleaned[pos]
 		switch {
-		case r >= '0' && r <= '9':
-			remainder = (remainder*10 + int(r-'0')) % 97
-		case r >= 'A' && r <= 'Z':
-			val := int(r-'A') + 10 // 10..35 (always 2 decimal digits)
+		case c >= '0' && c <= '9':
+			remainder = (remainder*10 + int(c-'0')) % 97
+		case c >= 'A' && c <= 'Z':
+			val := int(c-'A') + 10 // 10..35 (always 2 decimal digits)
 			remainder = (remainder*100 + val) % 97
 		default:
 			return false

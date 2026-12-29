@@ -26,9 +26,54 @@ type Finding struct {
 	Confidence string   `json:"confidence"` // "high" | "medium"
 }
 
-// Rule defines a 2-stage detector:
-//  1. Fast pre-compiled regex to extract candidates.
-//  2. Optional mathematical/domain validator to eliminate false positives.
+// textStats holds single-pass ASCII byte statistics used by rule pre-filters to skip
+// unnecessary regex evaluations without sacrificing recall.
+type textStats struct {
+	length   int
+	digits   int
+	uppers   int
+	hasAt    bool
+	hasDot   bool
+	hasDash  bool
+	hasColon bool
+	hasPlus  bool
+	hasZero  bool
+	has2or3  bool
+}
+
+func analyzeText(s string) textStats {
+	st := textStats{length: len(s)}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= '0' && c <= '9':
+			st.digits++
+			if c == '0' {
+				st.hasZero = true
+			} else if c == '2' || c == '3' {
+				st.has2or3 = true
+			}
+		case c >= 'A' && c <= 'Z':
+			st.uppers++
+		case c == '@':
+			st.hasAt = true
+		case c == '.':
+			st.hasDot = true
+		case c == '-':
+			st.hasDash = true
+		case c == ':':
+			st.hasColon = true
+		case c == '+':
+			st.hasPlus = true
+		}
+	}
+	return st
+}
+
+// Rule defines a 3-stage detector:
+//  1. Optional O(1) lossless pre-check to skip impossible cells before running regex.
+//  2. Pre-compiled regex to extract candidates.
+//  3. Optional mathematical/domain validator to eliminate false positives.
 type Rule struct {
 	ID         string
 	Name       string
@@ -37,6 +82,7 @@ type Rule struct {
 	Priority   int // Higher priority wins when two rules match overlapping byte spans
 	Pattern    *regexp.Regexp
 	Validate   func(match string) bool
+	preCheck   func(text string, st *textStats) bool
 }
 
 // Engine holds a compiled set of detection rules and is safe for concurrent use across goroutines.
@@ -62,10 +108,11 @@ func NewEngineWithCustom(onlyIDs []string, excludeIDs []string, customRules []Ru
 			Name:       "credit-card-pan",
 			Category:   CategoryFinancial,
 			Confidence: "high",
-			Priority:   100,
+			Priority:   99,
 			// Matches 13-19 digit card numbers optionally grouped by spaces or hyphens (always ends on a digit).
 			Pattern:  regexp.MustCompile(`\b\d(?:[ -]?\d){12,18}\b`),
-			Validate: IsValidLuhn,
+			Validate: IsValidCardPAN,
+			preCheck: func(_ string, st *textStats) bool { return st.digits >= 13 },
 		},
 		{
 			ID:         "PII002",
@@ -76,6 +123,7 @@ func NewEngineWithCustom(onlyIDs []string, excludeIDs []string, customRules []Ru
 			// Matches EU/UK/MENA IBANs with optional 4-char grouping spaces.
 			Pattern:  regexp.MustCompile(`\b[A-Z]{2}\d{2}(?:[ -]?[A-Z0-9]{4}){2,7}(?:[ -]?[A-Z0-9]{1,4})?\b`),
 			Validate: IsValidIBAN,
+			preCheck: func(_ string, st *textStats) bool { return st.length >= 15 && st.uppers >= 2 && st.digits >= 2 },
 		},
 		{
 			ID:         "PII003",
@@ -89,15 +137,17 @@ func NewEngineWithCustom(onlyIDs []string, excludeIDs []string, customRules []Ru
 				// Skip already-pseudonymized placeholder domains so re-scanning is idempotent.
 				return !strings.HasSuffix(low, ".invalid") && !strings.HasSuffix(low, "@example.com")
 			},
+			preCheck: func(_ string, st *textStats) bool { return st.hasAt && st.hasDot },
 		},
 		{
 			ID:         "PII004",
 			Name:       "egyptian-national-id",
 			Category:   CategoryPII,
 			Confidence: "high",
-			Priority:   85,
+			Priority:   100, // Beats 14-digit Diners Club PAN when DOB + governorate code are valid
 			Pattern:    regexp.MustCompile(`\b[23]\d{13}\b`),
 			Validate:   IsValidEgyptianNID,
+			preCheck:   func(_ string, st *textStats) bool { return st.digits >= 14 && st.has2or3 },
 		},
 		{
 			ID:         "PII005",
@@ -105,17 +155,18 @@ func NewEngineWithCustom(onlyIDs []string, excludeIDs []string, customRules []Ru
 			Category:   CategoryPII,
 			Confidence: "medium",
 			Priority:   60,
-			// International E.164 (+20, +44, +49, +966, +971, +1, etc.) OR local Egyptian mobile (010/011/012/015).
-			Pattern: regexp.MustCompile(`(?:\+(?:20|44|49|33|31|34|39|966|971|965|974|1)[ -]?(?:\d[ -]?){8,11}\d|\b01[0125]\d{8}\b)`),
+			// International E.164 (+20, +44, +49, +966, +971, +1, etc.) OR local Egyptian mobile (010/011/012/015, plain or spaced/hyphenated).
+			Pattern: regexp.MustCompile(`(?:\+(?:20|44|49|33|31|34|39|966|971|965|974|1)[ -]?(?:\d[ -]?){8,11}\d|\b01[0125](?:[ -]?\d{4}[ -]?\d{4}|\d{8})\b)`),
 			Validate: func(m string) bool {
 				digits := 0
-				for _, r := range m {
-					if r >= '0' && r <= '9' {
+				for i := 0; i < len(m); i++ {
+					if m[i] >= '0' && m[i] <= '9' {
 						digits++
 					}
 				}
 				return digits >= 10 && digits <= 15
 			},
+			preCheck: func(_ string, st *textStats) bool { return st.digits >= 10 && (st.hasPlus || st.hasZero) },
 		},
 		{
 			ID:         "PII006",
@@ -127,6 +178,9 @@ func NewEngineWithCustom(onlyIDs []string, excludeIDs []string, customRules []Ru
 			Validate: func(m string) bool {
 				return IsLikelyRealSecret(m, 3.2)
 			},
+			preCheck: func(text string, st *textStats) bool {
+				return st.length >= 20 && st.uppers >= 4 && (strings.Contains(text, "AKIA") || strings.Contains(text, "ASIA"))
+			},
 		},
 		{
 			ID:         "PII007",
@@ -136,6 +190,9 @@ func NewEngineWithCustom(onlyIDs []string, excludeIDs []string, customRules []Ru
 			Priority:   98,
 			Pattern:    regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{10,}\b`),
 			Validate:   nil,
+			preCheck: func(text string, st *textStats) bool {
+				return st.length >= 30 && st.hasDot && strings.Contains(text, "eyJ")
+			},
 		},
 		{
 			ID:         "PII008",
@@ -148,6 +205,9 @@ func NewEngineWithCustom(onlyIDs []string, excludeIDs []string, customRules []Ru
 			Validate: func(m string) bool {
 				return IsLikelyRealSecret(m, 3.5)
 			},
+			preCheck: func(text string, st *textStats) bool {
+				return st.length >= 24 && (strings.Contains(text, "sk_live_") || strings.Contains(text, "ghp_") || strings.Contains(text, "github_pat_") || strings.Contains(text, "AIza"))
+			},
 		},
 		{
 			ID:         "PII009",
@@ -157,6 +217,7 @@ func NewEngineWithCustom(onlyIDs []string, excludeIDs []string, customRules []Ru
 			Priority:   86,
 			Pattern:    regexp.MustCompile(`\b[A-Z]{2}[ -]?\d{2}[ -]?\d{2}[ -]?\d{2}[ -]?[A-D]\b`),
 			Validate:   IsValidUKNINO,
+			preCheck:   func(_ string, st *textStats) bool { return st.length >= 9 && st.uppers >= 3 && st.digits >= 6 },
 		},
 		{
 			ID:         "PII010",
@@ -166,6 +227,7 @@ func NewEngineWithCustom(onlyIDs []string, excludeIDs []string, customRules []Ru
 			Priority:   86,
 			Pattern:    regexp.MustCompile(`\b\d{3}-\d{2}-\d{4}\b`),
 			Validate:   IsValidUSSSN,
+			preCheck:   func(_ string, st *textStats) bool { return st.length >= 11 && st.hasDash && st.digits >= 9 },
 		},
 		{
 			ID:         "PII011",
@@ -175,6 +237,7 @@ func NewEngineWithCustom(onlyIDs []string, excludeIDs []string, customRules []Ru
 			Priority:   75,
 			Pattern:    regexp.MustCompile(`\b[A-Z]{4}[A-Z]{2}[A-Z2-9][A-NP-Z0-9](?:[A-Z0-9]{3})?\b`),
 			Validate:   IsValidSWIFTBIC,
+			preCheck:   func(_ string, st *textStats) bool { return st.length >= 8 && st.uppers >= 6 },
 		},
 		{
 			ID:         "PII012",
@@ -184,6 +247,9 @@ func NewEngineWithCustom(onlyIDs []string, excludeIDs []string, customRules []Ru
 			Priority:   100,
 			Pattern:    regexp.MustCompile(`-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----`),
 			Validate:   nil,
+			preCheck: func(text string, st *textStats) bool {
+				return st.hasDash && strings.Contains(text, "PRIVATE KEY-----")
+			},
 		},
 		{
 			ID:         "PII013",
@@ -193,6 +259,9 @@ func NewEngineWithCustom(onlyIDs []string, excludeIDs []string, customRules []Ru
 			Priority:   99, // Higher than email so user:pass@host isn't split by PII003
 			Pattern:    regexp.MustCompile(`\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|sqlserver|mssql|amqp|amqps)://[^:\s/"']+:[^@\s/"']+@[^\s"'<>]+`),
 			Validate:   IsLikelyDBSecretURI,
+			preCheck: func(text string, st *textStats) bool {
+				return st.hasColon && st.hasAt && strings.Contains(text, "://")
+			},
 		},
 		{
 			ID:         "PII014",
@@ -202,6 +271,7 @@ func NewEngineWithCustom(onlyIDs []string, excludeIDs []string, customRules []Ru
 			Priority:   55,
 			Pattern:    regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`),
 			Validate:   IsPublicIPv4,
+			preCheck:   func(_ string, st *textStats) bool { return st.length >= 7 && st.hasDot && st.digits >= 4 },
 		},
 	}
 
@@ -253,6 +323,8 @@ func (e *Engine) Scan(text string) []Finding {
 		return nil
 	}
 
+	st := analyzeText(text)
+
 	type candidate struct {
 		finding  Finding
 		priority int
@@ -260,7 +332,11 @@ func (e *Engine) Scan(text string) []Finding {
 
 	var candidates []candidate
 
-	for _, rule := range e.rules {
+	for i := range e.rules {
+		rule := &e.rules[i]
+		if rule.preCheck != nil && !rule.preCheck(text, &st) {
+			continue
+		}
 		matches := rule.Pattern.FindAllStringIndex(text, -1)
 		for _, loc := range matches {
 			start, end := loc[0], loc[1]
