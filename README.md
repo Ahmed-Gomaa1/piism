@@ -9,7 +9,7 @@
 
 ## Demo
 
-![piism terminal demo](docs/assets/demo.gif)
+![piism terminal demo](docs/assets/demo-hd.gif)
 
 Try it locally against the bundled sample fixtures (`examples/`), or grab a prebuilt Linux/macOS/Windows binary from [Releases](https://github.com/Ahmed-Gomaa1/piism/releases):
 
@@ -31,7 +31,7 @@ docker run --rm --network=none -v "$PWD:/data:ro" piism scan /data/examples
 
 ## Architecture Overview
 
-![piism Architecture Overview](docs/assets/architecture-overview.svg)
+![piism Architecture Overview](docs/assets/architecture-clean.svg)
 
 | Package | Responsibility |
 | :--- | :--- |
