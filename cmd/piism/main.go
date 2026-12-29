@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -20,7 +21,7 @@ import (
 	"github.com/Ahmed-Gomaa1/piism/internal/report"
 )
 
-const version = "0.7.1"
+const version = "0.8.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -54,16 +55,16 @@ func printUsage() {
 Usage:
   piism scan [flags] <file|dir|s3://|gs://|az://|postgres://|->   Scan local files, Parquet, Cloud, or Postgres
   piism mask [flags] <file|->                                     Pseudonymize PII in-stream (CSV/JSONL/Parquet/Text/.gz)
-  piism init [flags]                                              Create a starter piism.yaml governance policy
+  piism init [flags]                                              Create starter or --from-scan piism.yaml policy
   piism rules [flags]                                             List built-in + custom rules
   piism version                                                   Show version
 
 Examples:
-  piism scan examples/
+  piism scan --report-md audit.md --report-html audit.html examples/
   piism scan --sample 1000 s3://my-bucket/staging/users.parquet
   piism scan --sample 500 --table public.customers postgres://ro_user:pass@host:5432/db
-  piism mask --mode hmac --key-env PIISM_KEY -o safe.parquet users.parquet
-  piism init
+  piism init --from-scan data/customers.parquet -o piism.yaml
+  piism mask --mode hmac --key-env PIISM_KEY --auto-kyc -o safe.parquet users.parquet
 `)
 }
 
@@ -90,8 +91,11 @@ func buildEngineFromConfig(cfgPath string, onlyFlag string, excludeFlag string) 
 func runInit(args []string, stdout io.Writer, stderr io.Writer) int {
 	fsFlags := flag.NewFlagSet("init", flag.ContinueOnError)
 	fsFlags.SetOutput(stderr)
-	outPath := fsFlags.String("o", "piism.yaml", "Target path for starter config")
+	outPath := fsFlags.String("o", "piism.yaml", "Target path for generated config")
 	force := fsFlags.Bool("force", false, "Overwrite existing file")
+	fromScan := fsFlags.String("from-scan", "", "Scan a file, folder, cloud URI, or Postgres URI to auto-suggest piism.yaml")
+	sampleLimit := fsFlags.Int("sample", 500, "Max rows per source when using --from-scan")
+	tableFlag := fsFlags.String("table", "", "Optional comma-separated tables when --from-scan points to a Postgres URI")
 	if err := fsFlags.Parse(args); err != nil {
 		return 2
 	}
@@ -102,12 +106,56 @@ func runInit(args []string, stdout io.Writer, stderr io.Writer) int {
 			return 2
 		}
 	}
-	if err := os.WriteFile(*outPath, []byte(config.StarterYAML()), 0o644); err != nil {
+
+	yamlContent := config.StarterYAML()
+	if strings.TrimSpace(*fromScan) != "" {
+		eng := detector.DefaultEngine()
+		rep, err := engine.ScanTargets(context.Background(), []string{strings.TrimSpace(*fromScan)}, eng, engine.Options{
+			Format:      "auto",
+			SampleLimit: *sampleLimit,
+			Tables:      splitCSVFlag(*tableFlag),
+		})
+		if err != nil {
+			fmt.Fprintf(stderr, "Error scanning %s for --from-scan: %v\n", *fromScan, err)
+			return 2
+		}
+		catSet := make(map[string]bool)
+		piiColSet := make(map[string]bool)
+		for _, m := range rep.Matches {
+			catSet[string(m.Category)] = true
+			if m.Column != "" {
+				piiColSet[m.Column] = true
+			}
+		}
+		yamlContent = config.GenerateYAMLFromScan(config.ScanPolicyHint{
+			TargetLabel:      *fromScan,
+			SourcesScanned:   rep.FilesScanned,
+			RowsScanned:      rep.RowsScanned,
+			TotalMatches:     rep.TotalMatches,
+			FoundCategories:  sortedKeys(catSet),
+			SuggestedKYCCols: config.SuggestKYCColumns(rep.ObservedColumns),
+			SamplePIIColumns: sortedKeys(piiColSet),
+		})
+	}
+
+	if err := os.WriteFile(*outPath, []byte(yamlContent), 0o644); err != nil {
 		fmt.Fprintf(stderr, "Error writing %s: %v\n", *outPath, err)
 		return 2
 	}
-	fmt.Fprintf(stdout, "[OK] Created starter governance policy at %s\n", *outPath)
+	fmt.Fprintf(stdout, "[OK] Created governance policy at %s\n", *outPath)
 	return 0
+}
+
+func sortedKeys(m map[string]bool) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func runRules(args []string, stdout io.Writer, stderr io.Writer) int {
@@ -137,6 +185,8 @@ func runScan(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer)
 	cfgFlag := fsFlags.String("config", "", "Path to piism.yaml policy file (auto-detected if present)")
 	jsonOut := fsFlags.Bool("json", false, "Output machine-readable JSON report")
 	sarifOut := fsFlags.Bool("sarif", false, "Output SARIF 2.1.0 report for GitHub Code Scanning")
+	reportMD := fsFlags.String("report-md", "", "Write a Markdown Compliance & PII Inventory report to path (or '-' for stdout)")
+	reportHTML := fsFlags.String("report-html", "", "Write a standalone offline HTML Compliance report to path")
 	workers := fsFlags.Int("workers", 0, "Number of concurrent worker goroutines (0 = NumCPU)")
 	sampleLimit := fsFlags.Int("sample", 0, "Scan at most N rows per file/table (0 = scan all)")
 	tableFlag := fsFlags.String("table", "", "Comma-separated table names for Postgres URIs (default: auto-discover)")
@@ -180,18 +230,56 @@ func runScan(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer)
 		return 2
 	}
 
-	switch {
-	case *sarifOut:
-		if err := report.WriteSARIF(stdout, version, eng.Rules(), rep); err != nil {
-			fmt.Fprintf(stderr, "Error writing SARIF: %v\n", err)
+	wroteStdoutReport := false
+	if *reportMD != "" {
+		if *reportMD == "-" {
+			if err := report.WriteComplianceMarkdown(stdout, version, rep, rep.ObservedColumns); err != nil {
+				fmt.Fprintf(stderr, "Error writing Markdown report: %v\n", err)
+				return 2
+			}
+			wroteStdoutReport = true
+		} else {
+			f, err := os.Create(*reportMD)
+			if err != nil {
+				fmt.Fprintf(stderr, "Error creating %s: %v\n", *reportMD, err)
+				return 2
+			}
+			wErr := report.WriteComplianceMarkdown(f, version, rep, rep.ObservedColumns)
+			_ = f.Close()
+			if wErr != nil {
+				fmt.Fprintf(stderr, "Error writing %s: %v\n", *reportMD, wErr)
+				return 2
+			}
+		}
+	}
+	if *reportHTML != "" {
+		f, err := os.Create(*reportHTML)
+		if err != nil {
+			fmt.Fprintf(stderr, "Error creating %s: %v\n", *reportHTML, err)
 			return 2
 		}
-	case *jsonOut:
-		enc := json.NewEncoder(stdout)
-		enc.SetIndent("", "  ")
-		_ = enc.Encode(rep)
-	default:
-		printTerminalReport(stdout, rep)
+		wErr := report.WriteComplianceHTML(f, version, rep, rep.ObservedColumns)
+		_ = f.Close()
+		if wErr != nil {
+			fmt.Fprintf(stderr, "Error writing %s: %v\n", *reportHTML, wErr)
+			return 2
+		}
+	}
+
+	if !wroteStdoutReport {
+		switch {
+		case *sarifOut:
+			if err := report.WriteSARIF(stdout, version, eng.Rules(), rep); err != nil {
+				fmt.Fprintf(stderr, "Error writing SARIF: %v\n", err)
+				return 2
+			}
+		case *jsonOut:
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(rep)
+		default:
+			printTerminalReport(stdout, rep)
+		}
 	}
 
 	if rep.FailingMatches > 0 {
@@ -236,6 +324,7 @@ func runMask(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer)
 	outPath := fsFlags.String("o", "", "Output file path (defaults to stdout for Unix piping)")
 	keyEnv := fsFlags.String("key-env", "PIISM_KEY", "Environment variable holding the HMAC-SHA256 secret key (falls back to PIISM_SALT)")
 	saltEnv := fsFlags.String("salt-env", "", "Deprecated alias for --key-env")
+	autoKYC := fsFlags.Bool("auto-kyc", false, "Automatically force-mask common English/Arabic KYC name/address/DOB columns")
 	onlyFlag := fsFlags.String("only", "", "Comma-separated rule IDs to mask (e.g. PII001,PII003)")
 	excludeFlag := fsFlags.String("exclude", "", "Comma-separated rule IDs to skip (e.g. PII014)")
 
@@ -265,6 +354,9 @@ func runMask(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer)
 	if err != nil {
 		fmt.Fprintf(stderr, "Error: %v\n", err)
 		return 2
+	}
+	if *autoKYC {
+		cfg.AutoForceKYCColumns = true
 	}
 
 	m, err := masker.New(eng, masker.Mode(strings.ToLower(*modeFlag)), secretKey)

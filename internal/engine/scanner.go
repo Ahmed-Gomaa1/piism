@@ -36,13 +36,14 @@ type Match struct {
 
 // Report is the aggregated audit result returned by a concurrent scan.
 type Report struct {
-	FilesScanned   int     `json:"files_scanned"`
-	RowsScanned    int     `json:"rows_scanned"`
-	TotalMatches   int     `json:"total_matches"`
-	FailingMatches int     `json:"failing_matches"`
-	WorkersUsed    int     `json:"workers_used"`
-	DurationMs     int64   `json:"duration_ms"`
-	Matches        []Match `json:"matches"`
+	FilesScanned    int      `json:"files_scanned"`
+	RowsScanned     int      `json:"rows_scanned"`
+	TotalMatches    int      `json:"total_matches"`
+	FailingMatches  int      `json:"failing_matches"`
+	WorkersUsed     int      `json:"workers_used"`
+	DurationMs      int64    `json:"duration_ms"`
+	ObservedColumns []string `json:"observed_columns,omitempty"`
+	Matches         []Match  `json:"matches"`
 }
 
 // Options configures the concurrent scanning engine.
@@ -58,6 +59,7 @@ type Options struct {
 type fileResult struct {
 	path    string
 	rows    int
+	cols    []string
 	matches []Match
 	err     error
 }
@@ -178,15 +180,16 @@ func ScanRemoteURI(ctx context.Context, uri string, eng *detector.Engine, opts O
 			return Report{Matches: []Match{}}, pErr
 		}
 		defer ps.Close()
-		rows, matches, scanErr := scanRecordStream(ps, uri, eng, opts)
+		rows, cols, matches, scanErr := scanRecordStream(ps, uri, eng, opts)
 		if scanErr != nil {
 			return Report{Matches: []Match{}}, scanErr
 		}
 		rep := Report{
-			FilesScanned: 1,
-			RowsScanned:  rows,
-			WorkersUsed:  1,
-			Matches:      matches,
+			FilesScanned:    1,
+			RowsScanned:     rows,
+			WorkersUsed:     1,
+			ObservedColumns: cols,
+			Matches:         matches,
 		}
 		finalizeReport(&rep, start)
 		return rep, nil
@@ -210,6 +213,7 @@ func ScanRemoteURI(ctx context.Context, uri string, eng *detector.Engine, opts O
 	}
 
 	var rows int
+	var cols []string
 	var matches []Match
 	if reader.DetectFormat(opts.Format, logicalName) == "parquet" {
 		data, readErr := io.ReadAll(r)
@@ -221,19 +225,20 @@ func ScanRemoteURI(ctx context.Context, uri string, eng *detector.Engine, opts O
 			return Report{Matches: []Match{}}, pErr
 		}
 		defer ps.Close()
-		rows, matches, err = scanRecordStream(ps, uri, eng, opts)
+		rows, cols, matches, err = scanRecordStream(ps, uri, eng, opts)
 	} else {
-		rows, matches, err = scanStream(r, uri, logicalName, eng, opts)
+		rows, cols, matches, err = scanStream(r, uri, logicalName, eng, opts)
 	}
 	if err != nil {
 		return Report{Matches: []Match{}}, err
 	}
 
 	rep := Report{
-		FilesScanned: 1,
-		RowsScanned:  rows,
-		WorkersUsed:  1,
-		Matches:      matches,
+		FilesScanned:    1,
+		RowsScanned:     rows,
+		WorkersUsed:     1,
+		ObservedColumns: cols,
+		Matches:         matches,
 	}
 	finalizeReport(&rep, start)
 	return rep, nil
@@ -251,13 +256,20 @@ func ScanPostgresURI(ctx context.Context, dbURI string, eng *detector.Engine, op
 		WorkersUsed: 1,
 		Matches:     []Match{},
 	}
+	colSet := make(map[string]bool)
 	for _, tbl := range samples {
 		rep.FilesScanned++
 		for _, rec := range tbl.Records {
 			rep.RowsScanned++
+			for _, f := range rec.Fields {
+				if f.Column != "" {
+					colSet[f.Column] = true
+				}
+			}
 			rep.Matches = append(rep.Matches, scanRecord(rec, tbl.TableLabel, eng, opts)...)
 		}
 	}
+	rep.ObservedColumns = mapKeysSorted(colSet)
 	finalizeReport(&rep, start)
 	return rep, nil
 }
@@ -295,10 +307,11 @@ func ScanFiles(files []string, eng *detector.Engine, opts Options) (Report, erro
 		go func() {
 			defer wg.Done()
 			for path := range jobs {
-				rows, matches, err := scanSingleFile(path, eng, opts)
+				rows, cols, matches, err := scanSingleFile(path, eng, opts)
 				results <- fileResult{
 					path:    path,
 					rows:    rows,
+					cols:    cols,
 					matches: matches,
 					err:     err,
 				}
@@ -317,6 +330,7 @@ func ScanFiles(files []string, eng *detector.Engine, opts Options) (Report, erro
 	}()
 
 	var firstErr error
+	colSet := make(map[string]bool)
 	for res := range results {
 		if res.err != nil && firstErr == nil {
 			firstErr = fmt.Errorf("scanning %s: %w", res.path, res.err)
@@ -324,6 +338,9 @@ func ScanFiles(files []string, eng *detector.Engine, opts Options) (Report, erro
 		}
 		report.FilesScanned++
 		report.RowsScanned += res.rows
+		for _, c := range res.cols {
+			colSet[c] = true
+		}
 		report.Matches = append(report.Matches, res.matches...)
 	}
 
@@ -331,29 +348,31 @@ func ScanFiles(files []string, eng *detector.Engine, opts Options) (Report, erro
 		return report, firstErr
 	}
 
+	report.ObservedColumns = mapKeysSorted(colSet)
 	finalizeReport(&report, start)
 	return report, nil
 }
 
-// ScanReader scans an io.Reader (such as stdin) in O(1) memory.
+// ScanReader scans an io.Reader (such as stdin) in bounded memory.
 func ScanReader(r io.Reader, label string, eng *detector.Engine, opts Options) (Report, error) {
 	start := time.Now()
-	rows, matches, err := scanStream(r, label, label, eng, opts)
+	rows, cols, matches, err := scanStream(r, label, label, eng, opts)
 	rep := Report{
-		FilesScanned: 1,
-		RowsScanned:  rows,
-		WorkersUsed:  1,
-		Matches:      matches,
+		FilesScanned:    1,
+		RowsScanned:     rows,
+		WorkersUsed:     1,
+		ObservedColumns: cols,
+		Matches:         matches,
 	}
 	finalizeReport(&rep, start)
 	return rep, err
 }
 
-func scanSingleFile(path string, eng *detector.Engine, opts Options) (int, []Match, error) {
+func scanSingleFile(path string, eng *detector.Engine, opts Options) (int, []string, []Match, error) {
 	if reader.DetectFormat(opts.Format, path) == "parquet" {
 		ps, err := reader.OpenParquetFile(path)
 		if err != nil {
-			return 0, nil, err
+			return 0, nil, nil, err
 		}
 		defer ps.Close()
 		return scanRecordStream(ps, path, eng, opts)
@@ -361,7 +380,7 @@ func scanSingleFile(path string, eng *detector.Engine, opts Options) (int, []Mat
 
 	f, err := os.Open(path)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
 	defer f.Close()
 
@@ -370,7 +389,7 @@ func scanSingleFile(path string, eng *detector.Engine, opts Options) (int, []Mat
 	if strings.HasSuffix(strings.ToLower(path), ".gz") {
 		gz, gzErr := gzip.NewReader(f)
 		if gzErr != nil {
-			return 0, nil, fmt.Errorf("opening gzip stream: %w", gzErr)
+			return 0, nil, nil, fmt.Errorf("opening gzip stream: %w", gzErr)
 		}
 		defer gz.Close()
 		r = gz
@@ -380,29 +399,38 @@ func scanSingleFile(path string, eng *detector.Engine, opts Options) (int, []Mat
 	return scanStream(r, path, logicalName, eng, opts)
 }
 
-func scanStream(r io.Reader, reportLabel string, formatHint string, eng *detector.Engine, opts Options) (int, []Match, error) {
+func scanStream(r io.Reader, reportLabel string, formatHint string, eng *detector.Engine, opts Options) (int, []string, []Match, error) {
 	stream, err := reader.OpenStream(r, opts.Format, formatHint)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
 	return scanRecordStream(stream, reportLabel, eng, opts)
 }
 
-func scanRecordStream(stream reader.Stream, label string, eng *detector.Engine, opts Options) (int, []Match, error) {
+func scanRecordStream(stream reader.Stream, label string, eng *detector.Engine, opts Options) (int, []string, []Match, error) {
 	rows := 0
 	var matches []Match
+	colSet := make(map[string]bool)
 	for {
 		if opts.SampleLimit > 0 && rows >= opts.SampleLimit {
-			return rows, matches, nil
+			return rows, mapKeysSorted(colSet), matches, nil
 		}
 		rec, err := stream.Next()
 		if err == io.EOF {
-			return rows, matches, nil
+			return rows, mapKeysSorted(colSet), matches, nil
 		}
 		if err != nil {
-			return rows, matches, err
+			return rows, mapKeysSorted(colSet), matches, err
 		}
 		rows++
+		// Capture column headers from early rows (handles nested JSON keys without scanning 1M map inserts).
+		if rows <= 50 {
+			for _, f := range rec.Fields {
+				if f.Column != "" && f.Column != "line" && f.Column != "$raw" {
+					colSet[f.Column] = true
+				}
+			}
+		}
 		matches = append(matches, scanRecord(rec, label, eng, opts)...)
 	}
 }
@@ -449,6 +477,28 @@ func mergeReport(dst *Report, src Report) {
 		dst.WorkersUsed = src.WorkersUsed
 	}
 	dst.Matches = append(dst.Matches, src.Matches...)
+	if len(src.ObservedColumns) > 0 {
+		colSet := make(map[string]bool, len(dst.ObservedColumns)+len(src.ObservedColumns))
+		for _, c := range dst.ObservedColumns {
+			colSet[c] = true
+		}
+		for _, c := range src.ObservedColumns {
+			colSet[c] = true
+		}
+		dst.ObservedColumns = mapKeysSorted(colSet)
+	}
+}
+
+func mapKeysSorted(m map[string]bool) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func finalizeReport(rep *Report, start time.Time) {

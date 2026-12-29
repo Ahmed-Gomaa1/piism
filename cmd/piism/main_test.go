@@ -96,3 +96,72 @@ func TestCLIEndToEndInitScanMaskParquetAndPolicy(t *testing.T) {
 		t.Fatalf("expected exit 0 after masking parquet, got %d (out=%s)", cleanCode, out.String())
 	}
 }
+
+func TestCLIV08InitFromScanComplianceReportsAndAutoKYC(t *testing.T) {
+	dir := t.TempDir()
+	csvIn := filepath.Join(dir, "kyc_bank.csv")
+	csvContent := "id,customer_name,اسم_العميل,email,nid,card\n" +
+		"1,Ahmed Gomaa,أحمد جمعة,ahmed@nbk.com,٣٠١٠٥١٥٠١٠١٢٣٤,4532-0151-1283-0366\n" +
+		"2,Sara Ali,سارة علي,sara@bank.de,29508201701234,5078-0300-0000-0003\n"
+	if err := os.WriteFile(csvIn, []byte(csvContent), 0o644); err != nil {
+		t.Fatalf("write csv failed: %v", err)
+	}
+
+	// 1. `piism init --from-scan` generates valid piism.yaml with English & Arabic KYC column suggestions!
+	genCfg := filepath.Join(dir, "generated_piism.yaml")
+	var out, errBuf bytes.Buffer
+	if code := runInit([]string{"--from-scan", csvIn, "-o", genCfg}, &out, &errBuf); code != 0 {
+		t.Fatalf("piism init --from-scan failed: code=%d err=%s", code, errBuf.String())
+	}
+	cfgBytes, _ := os.ReadFile(genCfg)
+	if !strings.Contains(string(cfgBytes), "customer_name") || !strings.Contains(string(cfgBytes), "اسم_العميل") || !strings.Contains(string(cfgBytes), "auto_force_kyc_columns: true") {
+		t.Errorf("generated piism.yaml missing KYC suggestions:\n%s", string(cfgBytes))
+	}
+
+	// 2. `piism scan --report-md --report-html` generates both compliance audit reports!
+	mdPath := filepath.Join(dir, "audit.md")
+	htmlPath := filepath.Join(dir, "audit.html")
+	out.Reset()
+	errBuf.Reset()
+	if scanCode := runScan([]string{"--report-md", mdPath, "--report-html", htmlPath, csvIn}, strings.NewReader(""), &out, &errBuf); scanCode != 1 {
+		t.Fatalf("expected exit 1 on leaks, got %d (err=%s)", scanCode, errBuf.String())
+	}
+	mdBytes, _ := os.ReadFile(mdPath)
+	htmlBytes, _ := os.ReadFile(htmlPath)
+	if !strings.Contains(string(mdBytes), "Sensitive Data Inventory Matrix") || !strings.Contains(string(htmlBytes), "<!DOCTYPE html>") {
+		t.Errorf("compliance reports missing expected headers")
+	}
+
+	// 3. `piism scan --report-md -` writes Markdown directly to stdout cleanly!
+	out.Reset()
+	errBuf.Reset()
+	if stdCode := runScan([]string{"--report-md", "-", csvIn}, strings.NewReader(""), &out, &errBuf); stdCode != 1 {
+		t.Fatalf("expected exit 1 on stdout markdown report, got %d", stdCode)
+	}
+	if !strings.Contains(out.String(), "# piism Data Privacy & Compliance Report") {
+		t.Errorf("stdout markdown report missing title: %s", out.String())
+	}
+
+	// 4. `piism mask --mode hmac --auto-kyc` masks both structured PII AND English/Arabic KYC name columns!
+	maskedOut := filepath.Join(dir, "safe_kyc.csv")
+	t.Setenv("PIISM_KEY", "v08-banking-secret-key")
+	out.Reset()
+	errBuf.Reset()
+	if mCode := runMask([]string{"--mode", "hmac", "--auto-kyc", "-o", maskedOut, csvIn}, strings.NewReader(""), &out, &errBuf); mCode != 0 {
+		t.Fatalf("mask --auto-kyc failed: code=%d err=%s", mCode, errBuf.String())
+	}
+	maskedBytes, _ := os.ReadFile(maskedOut)
+	if strings.Contains(string(maskedBytes), "أحمد جمعة") || strings.Contains(string(maskedBytes), "Ahmed Gomaa") {
+		t.Errorf("--auto-kyc failed to force-mask customer names:\n%s", string(maskedBytes))
+	}
+	if !strings.Contains(string(maskedBytes), "FIELD_") {
+		t.Errorf("expected FIELD_ 128-bit pseudonymized KYC columns:\n%s", string(maskedBytes))
+	}
+
+	// Re-scan masked output -> 0 leaks!
+	out.Reset()
+	errBuf.Reset()
+	if reCode := runScan([]string{maskedOut}, strings.NewReader(""), &out, &errBuf); reCode != 0 {
+		t.Fatalf("expected 0 leaks on masked output, got code=%d out=%s", reCode, out.String())
+	}
+}
