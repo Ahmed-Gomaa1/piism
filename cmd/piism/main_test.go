@@ -96,3 +96,77 @@ func TestCLIEndToEndInitScanMaskParquetAndPolicy(t *testing.T) {
 		t.Fatalf("expected exit 0 after masking parquet, got %d (out=%s)", cleanCode, out.String())
 	}
 }
+
+func TestCLIV08InitFromScanComplianceReportsFPEAndSubsetting(t *testing.T) {
+	dir := t.TempDir()
+	csvIn := filepath.Join(dir, "kyc_bank.csv")
+	csvContent := "id,customer_name,اسم_العميل,email,nid,card\n" +
+		"1,Ahmed Gomaa,أحمد جمعة,ahmed@nbk.com,٣٠١٠٥١٥٠١٠١٢٣٤,4532-0151-1283-0366\n" +
+		"2,Sara Ali,سارة علي,sara@bank.de,29508201701234,5078-0300-0000-0003\n" +
+		"3,Omar Hassan,عمر حسن,omar@bank.sa,30001018801234,9682-0100-0000-0005\n"
+	if err := os.WriteFile(csvIn, []byte(csvContent), 0o644); err != nil {
+		t.Fatalf("write csv failed: %v", err)
+	}
+
+	// 1. `piism init --from-scan` generates valid piism.yaml with auto-suggested English & Arabic KYC columns!
+	genCfg := filepath.Join(dir, "generated_piism.yaml")
+	var out, errBuf bytes.Buffer
+	if code := runInit([]string{"--from-scan", csvIn, "-o", genCfg}, &out, &errBuf); code != 0 {
+		t.Fatalf("piism init --from-scan failed: code=%d err=%s", code, errBuf.String())
+	}
+	cfgBytes, _ := os.ReadFile(genCfg)
+	if !strings.Contains(string(cfgBytes), "customer_name") || !strings.Contains(string(cfgBytes), "اسم_العميل") {
+		t.Errorf("generated piism.yaml missing KYC suggestions:\n%s", string(cfgBytes))
+	}
+
+	// 2. `piism scan --report-md --report-html` generates both compliance audit reports!
+	mdPath := filepath.Join(dir, "audit.md")
+	htmlPath := filepath.Join(dir, "audit.html")
+	out.Reset()
+	errBuf.Reset()
+	scanCode := runScan([]string{"--report-md", mdPath, "--report-html", htmlPath, csvIn}, strings.NewReader(""), &out, &errBuf)
+	if scanCode != 1 {
+		t.Fatalf("expected exit 1 on leaks, got %d (err=%s)", scanCode, errBuf.String())
+	}
+	mdBytes, _ := os.ReadFile(mdPath)
+	htmlBytes, _ := os.ReadFile(htmlPath)
+	if !strings.Contains(string(mdBytes), "Sensitive Data Inventory Matrix") || !strings.Contains(string(htmlBytes), "<!DOCTYPE html>") {
+		t.Errorf("compliance reports missing expected headers")
+	}
+
+	// 3. `piism mask --mode fpe --key-id k2 --auto-kyc --sample 2` subsets + masks cleanly!
+	fpeOut := filepath.Join(dir, "subset_fpe.csv")
+	t.Setenv("PIISM_KEY", "v08-banking-secret-key")
+	out.Reset()
+	errBuf.Reset()
+	mCode := runMask([]string{"--mode", "fpe", "--key-id", "k2", "--auto-kyc", "--sample", "2", "-o", fpeOut, csvIn}, strings.NewReader(""), &out, &errBuf)
+	if mCode != 0 {
+		t.Fatalf("mask fpe subset failed: code=%d err=%s", mCode, errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "rows=2") {
+		t.Errorf("expected rows=2 subsetting, got stderr=%s", errBuf.String())
+	}
+	maskedBytes, _ := os.ReadFile(fpeOut)
+	if strings.Contains(string(maskedBytes), "أحمد جمعة") || strings.Contains(string(maskedBytes), "Ahmed Gomaa") {
+		t.Errorf("--auto-kyc failed to force-mask customer names:\n%s", string(maskedBytes))
+	}
+
+	// Re-scan FPE output -> MUST exit 0 (0 leaks)!
+	out.Reset()
+	errBuf.Reset()
+	if reCode := runScan([]string{fpeOut}, strings.NewReader(""), &out, &errBuf); reCode != 0 {
+		t.Fatalf("expected 0 leaks on FPE masked output, got code=%d out=%s", reCode, out.String())
+	}
+
+	// 4. Verify CLI error paths (invalid key-id, missing key, same src/dst postgres table)
+	out.Reset()
+	errBuf.Reset()
+	if code := runMask([]string{"--mode", "hmac", "--key-id", "bad key!", csvIn}, strings.NewReader(""), &out, &errBuf); code != 2 {
+		t.Errorf("expected exit 2 on invalid --key-id, got %d", code)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := runMask([]string{"--mode", "hmac", "--table", "public.t", "--out-table", "public.t", "postgres://u:p@127.0.0.1:1/db"}, strings.NewReader(""), &out, &errBuf); code != 2 {
+		t.Errorf("expected exit 2 when --table == --out-table, got %d", code)
+	}
+}

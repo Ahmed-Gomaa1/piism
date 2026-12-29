@@ -154,6 +154,43 @@ func TestIntegrationRealPostgres(t *testing.T) {
 		}
 	}
 	t.Logf("Live PostgreSQL 16 integration PASS: rule hits=%+v", ruleHits)
+
+	// Verify PostgreSQL table-to-table masking into a separate destination table (with zero leaks on re-scan)!
+	_, _ = db.ExecContext(ctx, `DROP TABLE IF EXISTS public.piism_ci_customers_safe;`)
+	maskFn := func(col, val string) (string, int) {
+		findings := eng.Scan(val)
+		if len(findings) == 0 {
+			return val, 0
+		}
+		var out strings.Builder
+		cur := 0
+		for _, f := range findings {
+			out.WriteString(val[cur:f.Start])
+			out.WriteString("[MASKED_" + f.RuleID + "]")
+			cur = f.End
+		}
+		out.WriteString(val[cur:])
+		return out.String(), len(findings)
+	}
+	pgStats, err := MaskPostgresTable(ctx, uri, "public.piism_ci_customers", "public.piism_ci_customers_safe", 10, maskFn)
+	if err != nil {
+		t.Fatalf("MaskPostgresTable against live PostgreSQL failed: %v", err)
+	}
+	if pgStats.RowsProcessed != 2 || pgStats.TokensMasked < 5 {
+		t.Fatalf("unexpected live PG mask stats: %+v", pgStats)
+	}
+	safeSamples, err := SamplePostgres(ctx, uri, []string{"public.piism_ci_customers_safe"}, 10)
+	if err != nil || len(safeSamples) != 1 || len(safeSamples[0].Records) != 2 {
+		t.Fatalf("re-sampling masked PG table failed: err=%v samples=%+v", err, safeSamples)
+	}
+	for _, rec := range safeSamples[0].Records {
+		for _, f := range rec.Fields {
+			if leaks := eng.Scan(f.Value); len(leaks) != 0 {
+				t.Errorf("leak remained in live masked Postgres table col=%s val=%q: %+v", f.Column, f.Value, leaks)
+			}
+		}
+	}
+	t.Logf("Live PostgreSQL 16 table-to-table mask PASS: rows=%d tokens=%d", pgStats.RowsProcessed, pgStats.TokensMasked)
 }
 
 // TestIntegrationRealS3Parquet runs against a live S3-compatible server (e.g., RustFS)

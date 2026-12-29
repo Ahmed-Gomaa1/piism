@@ -23,13 +23,14 @@ type CustomRuleSpec struct {
 
 // Config holds the full governance policy loaded from piism.yaml / .piism.yaml.
 type Config struct {
-	OnlyRules        []string         `yaml:"only_rules"`
-	ExcludeRules     []string         `yaml:"exclude_rules"`
-	FailOnCategories []string         `yaml:"fail_on_categories"`
-	IgnoreColumns    []string         `yaml:"ignore_columns"`
-	IgnorePatterns   []string         `yaml:"ignore_patterns"`
-	ForceMaskColumns []string         `yaml:"force_mask_columns"`
-	CustomRules      []CustomRuleSpec `yaml:"custom_rules"`
+	OnlyRules           []string         `yaml:"only_rules"`
+	ExcludeRules        []string         `yaml:"exclude_rules"`
+	FailOnCategories    []string         `yaml:"fail_on_categories"`
+	IgnoreColumns       []string         `yaml:"ignore_columns"`
+	IgnorePatterns      []string         `yaml:"ignore_patterns"`
+	ForceMaskColumns    []string         `yaml:"force_mask_columns"`
+	AutoForceKYCColumns bool             `yaml:"auto_force_kyc_columns"`
+	CustomRules         []CustomRuleSpec `yaml:"custom_rules"`
 
 	// Precomputed lookup helpers populated during Load / Parse.
 	failCatSet   map[detector.Category]bool
@@ -172,12 +173,19 @@ func (c *Config) ShouldIgnoreColumn(col string) bool {
 	return matchColumnList(col, c.IgnoreColumns)
 }
 
-// IsForceMaskColumn checks if a column should always be HMAC-masked even without a regex PII match.
+// IsForceMaskColumn checks if a column should always be pseudonymized even without a regex PII match.
+// Honors both explicit force_mask_columns globs and auto_force_kyc_columns English/Arabic KYC heuristics.
 func (c *Config) IsForceMaskColumn(col string) bool {
-	if c == nil || len(c.ForceMaskColumns) == 0 {
+	if c == nil {
 		return false
 	}
-	return matchColumnList(col, c.ForceMaskColumns)
+	if len(c.ForceMaskColumns) > 0 && matchColumnList(col, c.ForceMaskColumns) {
+		return true
+	}
+	if c.AutoForceKYCColumns && IsLikelyKYCColumn(col) {
+		return true
+	}
+	return false
 }
 
 func matchColumnList(col string, patterns []string) bool {

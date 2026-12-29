@@ -61,10 +61,19 @@ func (m *Masker) MaskParquet(ra io.ReaderAt, size int64, w io.Writer) (Stats, er
 	buf := make([]parquet.Row, 256)
 
 	for _, rg := range pf.RowGroups() {
+		if m.sampleLimit > 0 && stats.RowsProcessed >= m.sampleLimit {
+			break
+		}
 		rows := rg.Rows()
 		for {
+			if m.sampleLimit > 0 && stats.RowsProcessed >= m.sampleLimit {
+				break
+			}
 			n, readErr := rows.ReadRows(buf)
 			if n > 0 {
+				if m.sampleLimit > 0 && stats.RowsProcessed+n > m.sampleLimit {
+					n = m.sampleLimit - stats.RowsProcessed
+				}
 				outRows := make([]parquet.Row, n)
 				for i := 0; i < n; i++ {
 					stats.RowsProcessed++

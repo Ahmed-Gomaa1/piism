@@ -274,3 +274,100 @@ force_mask_columns:
 		t.Errorf("expected 0 leaks after masking Persian-digit text, got %+v", leaks)
 	}
 }
+
+func TestFPEModeKeyRotationAndSubsetting(t *testing.T) {
+	eng := detector.DefaultEngine()
+	cfg, _ := config.Parse([]byte("auto_force_kyc_columns: true\n"))
+
+	// 1. Format-Preserving Mode (--mode fpe): exact legacy column widths + deterministic + 100% idempotent!
+	mFPE, err := New(eng, ModeFPE, "fpe-banking-secret-key-2026")
+	if err != nil {
+		t.Fatalf("New ModeFPE failed: %v", err)
+	}
+	mFPE.WithPolicy(cfg)
+
+	nidASCII, c1 := mFPE.MaskString("30105150101234")
+	nidArabic, c2 := mFPE.MaskString("٣٠١٠٥١٥٠١٠١٢٣٤")
+	if c1 != 1 || c2 != 1 || nidASCII != nidArabic || len(nidASCII) != 14 || nidASCII[0] != '9' {
+		t.Errorf("FPE NID mismatch: ascii=%q arabic=%q", nidASCII, nidArabic)
+	}
+	if leaks := eng.Scan(nidASCII); len(leaks) != 0 {
+		t.Errorf("FPE NID re-triggered detector: %q -> %+v", nidASCII, leaks)
+	}
+
+	cardGrouped, _ := mFPE.MaskString("4532-0151-1283-0366")
+	cardPlain, _ := mFPE.MaskString("4532015112830366")
+	if len(cardGrouped) != 19 || !strings.HasPrefix(cardGrouped, "99") || len(cardPlain) != 16 || !strings.HasPrefix(cardPlain, "99") {
+		t.Errorf("FPE card width/prefix unexpected: grouped=%q plain=%q", cardGrouped, cardPlain)
+	}
+	if detector.IsValidLuhn(cardPlain) || len(eng.Scan(cardGrouped+" "+cardPlain)) != 0 {
+		t.Errorf("FPE card must be non-Luhn and idempotent: %q %q", cardGrouped, cardPlain)
+	}
+
+	mob1, _ := mFPE.MaskString("01012345678")
+	mob2, _ := mFPE.MaskString("+20 10-1234-5678")
+	if mob1 != mob2 || len(mob1) != 11 || !strings.HasPrefix(mob1, "019") || len(eng.Scan(mob1)) != 0 {
+		t.Errorf("FPE Egyptian mobile failed: mob1=%q mob2=%q", mob1, mob2)
+	}
+
+	ssnFPE, _ := mFPE.MaskString("412-88-3921")
+	if len(ssnFPE) != 11 || ssnFPE[0] != '9' || ssnFPE[3] != '-' || ssnFPE[6] != '-' || len(eng.Scan(ssnFPE)) != 0 {
+		t.Errorf("FPE SSN failed: %q", ssnFPE)
+	}
+
+	emailFPE, _ := mFPE.MaskString("ahmed@nbk.com")
+	if len(emailFPE) != 31 || !strings.HasSuffix(emailFPE, "@anon.invalid") || len(eng.Scan(emailFPE)) != 0 {
+		t.Errorf("FPE compact email failed: %q (len=%d)", emailFPE, len(emailFPE))
+	}
+
+	// auto_force_kyc_columns in FPE produces compact F_<12hex>
+	kycFPE, cntKYC := mFPE.MaskField("اسم_العميل", "أحمد جمعة")
+	if cntKYC != 1 || !strings.HasPrefix(kycFPE, "F_") || len(kycFPE) != 14 {
+		t.Errorf("FPE KYC force mask failed: %q", kycFPE)
+	}
+
+	// 2. Key Rotation (--key-id): distinct tokens + embedded version tag + validation
+	mK1, _ := New(eng, ModeHMAC, "shared-secret-key")
+	if _, err := mK1.WithKeyID("k1"); err != nil {
+		t.Fatalf("WithKeyID k1 failed: %v", err)
+	}
+	mK2, _ := New(eng, ModeHMAC, "shared-secret-key")
+	if _, err := mK2.WithKeyID("k2"); err != nil {
+		t.Fatalf("WithKeyID k2 failed: %v", err)
+	}
+	if _, err := mK2.WithKeyID("bad key!"); err == nil {
+		t.Errorf("expected error for invalid key-id with spaces/symbols")
+	}
+	if _, err := mK2.WithKeyID("this_key_id_is_way_too_long_123"); err == nil {
+		t.Errorf("expected error for >16 char key-id")
+	}
+
+	t1, _ := mK1.MaskString("ahmed@nbk.com")
+	t2, _ := mK2.MaskString("ahmed@nbk.com")
+	if t1 == t2 || !strings.HasPrefix(t1, "u_k1_") || !strings.HasPrefix(t2, "u_k2_") {
+		t.Errorf("key-id rotation tokens unexpected: t1=%q t2=%q", t1, t2)
+	}
+	if len(eng.Scan(t1+" "+t2)) != 0 {
+		t.Errorf("key-id tokens re-triggered detector: %q %q", t1, t2)
+	}
+
+	// 3. Deterministic Row Subsetting (--sample N across CSV, JSONL, Text)
+	mSub, _ := New(eng, ModeHMAC, "subset-key")
+	mSub.WithSampleLimit(2)
+
+	var csvOut bytes.Buffer
+	stCSV, err := mSub.MaskCSV(strings.NewReader("id,email\n1,a@nbk.com\n2,b@nbk.com\n3,c@nbk.com\n4,d@nbk.com\n"), &csvOut)
+	if err != nil || stCSV.RowsProcessed != 2 {
+		t.Fatalf("MaskCSV subsetting failed: err=%v stats=%+v", err, stCSV)
+	}
+	var jsonOut bytes.Buffer
+	stJSON, err := mSub.MaskJSONL(strings.NewReader("{\"e\":\"a@nbk.com\"}\n{\"e\":\"b@nbk.com\"}\n{\"e\":\"c@nbk.com\"}\n"), &jsonOut)
+	if err != nil || stJSON.RowsProcessed != 2 {
+		t.Fatalf("MaskJSONL subsetting failed: err=%v stats=%+v", err, stJSON)
+	}
+	var txtOut bytes.Buffer
+	stTxt, err := mSub.MaskText(strings.NewReader("a@nbk.com\nb@nbk.com\nc@nbk.com\n"), &txtOut)
+	if err != nil || stTxt.RowsProcessed != 2 {
+		t.Fatalf("MaskText subsetting failed: err=%v stats=%+v", err, stTxt)
+	}
+}

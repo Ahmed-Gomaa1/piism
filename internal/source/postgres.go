@@ -12,10 +12,21 @@ import (
 	_ "github.com/lib/pq"
 )
 
-// IsDatabaseURI returns true if target is a PostgreSQL connection URI.
-func IsDatabaseURI(target string) bool {
+// IsPostgresURI returns true if target is a PostgreSQL connection URI.
+func IsPostgresURI(target string) bool {
 	low := strings.ToLower(strings.TrimSpace(target))
 	return strings.HasPrefix(low, "postgres://") || strings.HasPrefix(low, "postgresql://")
+}
+
+// IsDatabaseURI returns true if target is a supported database URI
+// (PostgreSQL, Microsoft SQL Server, or Oracle).
+func IsDatabaseURI(target string) bool {
+	low := strings.ToLower(strings.TrimSpace(target))
+	return strings.HasPrefix(low, "postgres://") ||
+		strings.HasPrefix(low, "postgresql://") ||
+		strings.HasPrefix(low, "sqlserver://") ||
+		strings.HasPrefix(low, "mssql://") ||
+		strings.HasPrefix(low, "oracle://")
 }
 
 // TableSample holds sampled rows from one database table ready for PII scanning.

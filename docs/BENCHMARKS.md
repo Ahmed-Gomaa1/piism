@@ -1,6 +1,6 @@
-# Benchmarks, Peak RAM, Fuzzing & Evaluation Methodology (`v0.7.0`)
+# Benchmarks, Peak RAM, Fuzzing & Evaluation Methodology (`v0.8.0`)
 
-This document records the reproducible performance, memory, Parquet row-group, HTTP Range, fuzzing, and synthetic baseline-delta measurements for **`piism v0.7.0`**.
+This document records the reproducible performance, memory, Parquet row-group, HTTP Range, fuzzing, and synthetic baseline-delta measurements for **`piism`** (core detector/streaming hot-path unchanged between `v0.7.0` and `v0.8.0`).
 
 ---
 
@@ -45,7 +45,8 @@ Uncompressed remote Parquet objects (`s3://`, `gs://`, `az://`, `http(s)://`) ar
 - **Sampling case (`TestRemoteParquetHTTPRangeReaderPartialFetch`):** On a single `1,031,088`-byte (`1.03 MB`), 20-row-group Parquet test object sampled for 5 rows, `RemoteRangeReader` fetched `196,608` bytes (`19.1%`) in 3 HTTP `206` requests.
 - **Full-scan caveat:** The `19.1%` reduction applies specifically to `--sample N` head sampling. A full scan of all rows still reads most/all row-group data across the object (using bounded chunk reads rather than buffering the entire file at once).
 - **Concurrent overwrite protection (`TestRemoteParquetETagMismatchFails`):** `RemoteRangeReader` records the `ETag` returned by `HEAD`, sends `If-Match` on subsequent `Range` requests, and returns an error if the server responds with `HTTP 412 Precondition Failed` or a changed `ETag` header.
-- **CI emulator matrix:** Configured in `.github/workflows/ci.yml` against pinned containers: `postgres:16.6-alpine`, `rustfs/rustfs:1.0.3` (S3), `fsouza/fake-gcs-server:1.52` (GCS), and `mcr.microsoft.com/azure-storage/azurite:3.34.0` (Azure Blob).
+- **CI emulator matrix:** Configured in `.github/workflows/ci.yml` against pinned containers: `postgres:16.6-alpine` (both read-only scan and table-to-table masking), `rustfs/rustfs:1.0.3` (S3), `fsouza/fake-gcs-server:1.52` (GCS), and `mcr.microsoft.com/azure-storage/azurite:3.34.0` (Azure Blob). SQL Server (`go-mssqldb`) and Oracle (`go-ora/v2`) pure-Go drivers are tested via mock `database/sql/driver` tests (`internal/source/databases_test.go`).
+- **Test coverage & pure-Go verification (`v0.8.0`):** `73.7%` total statement coverage across all 8 packages; `CGO_ENABLED=0` cross-compilation verified for `linux/amd64` (`32.9 MB`), `darwin/arm64` (`31.9 MB`), and `windows/amd64`.
 
 ---
 

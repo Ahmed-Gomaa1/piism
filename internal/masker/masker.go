@@ -20,9 +20,10 @@ import (
 type Mode string
 
 const (
-	ModeHMAC    Mode = "hmac"    // Deterministic, join-safe, format-preserving HMAC-SHA256 pseudonymization
+	ModeHMAC    Mode = "hmac"    // Deterministic, join-safe 128-bit HMAC-SHA256 pseudonymization (36-47 char prefixed tokens)
+	ModeFPE     Mode = "fpe"     // Deterministic fixed-width format-preserving numeric/compact pseudonymization for legacy CHAR/VARCHAR schemas
 	ModeRedact  Mode = "redact"  // Full replacement with [REDACTED_<CATEGORY>]
-	ModePartial Mode = "partial" // Keeps first/last 3 chars (e.g. ahm****com) for debugging logs
+	ModePartial Mode = "partial" // Keeps first/last 3 runes (e.g. ahm****com) for debugging logs
 )
 
 // Stats summarizes a streaming mask operation.
@@ -33,10 +34,12 @@ type Stats struct {
 
 // Masker applies surgical in-place masking on text, CSV, JSONL, Parquet, and log streams.
 type Masker struct {
-	engine *detector.Engine
-	mode   Mode
-	key    []byte
-	policy *config.Config
+	engine      *detector.Engine
+	mode        Mode
+	key         []byte
+	keyID       string
+	sampleLimit int
+	policy      *config.Config
 }
 
 // WithPolicy attaches a piism.yaml governance policy (ignore_columns, ignore_patterns, force_mask_columns, custom prefixes).
@@ -45,18 +48,47 @@ func (m *Masker) WithPolicy(cfg *config.Config) *Masker {
 	return m
 }
 
-// New constructs a Masker. When mode is ModeHMAC, a non-empty secret key is required
+// WithKeyID attaches an optional key-rotation version tag (e.g. "k2" or "2026Q4").
+// KeyID is mixed into the HMAC domain and embedded in ModeHMAC tokens (e.g. CARD_k2_<32hex>)
+// so operators can audit key-rotation rollouts across tables.
+func (m *Masker) WithKeyID(keyID string) (*Masker, error) {
+	trimmed := strings.TrimSpace(keyID)
+	if trimmed == "" {
+		m.keyID = ""
+		return m, nil
+	}
+	if len(trimmed) > 16 {
+		return nil, fmt.Errorf("invalid --key-id %q (max 16 chars, alphanumeric/-/_)", keyID)
+	}
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+		if !ok {
+			return nil, fmt.Errorf("invalid --key-id %q (use alphanumeric, '-', or '_' only)", keyID)
+		}
+	}
+	m.keyID = trimmed
+	return m, nil
+}
+
+// WithSampleLimit caps the number of rows masked/written (deterministic dev/staging subsetting).
+func (m *Masker) WithSampleLimit(limit int) *Masker {
+	m.sampleLimit = limit
+	return m
+}
+
+// New constructs a Masker. When mode is ModeHMAC or ModeFPE, a non-empty secret key is required
 // so tokens cannot be reversed by brute-force or rainbow tables.
 func New(engine *detector.Engine, mode Mode, secretKey string) (*Masker, error) {
 	switch mode {
-	case ModeHMAC:
+	case ModeHMAC, ModeFPE:
 		if strings.TrimSpace(secretKey) == "" {
-			return nil, fmt.Errorf("hmac mode requires a non-empty secret key (use --key-env PIISM_KEY)")
+			return nil, fmt.Errorf("%s mode requires a non-empty secret key (use --key-env PIISM_KEY)", mode)
 		}
 	case ModeRedact, ModePartial:
 		// No secret key needed.
 	default:
-		return nil, fmt.Errorf("unsupported mask mode %q (use hmac, redact, or partial)", mode)
+		return nil, fmt.Errorf("unsupported mask mode %q (use hmac, fpe, redact, or partial)", mode)
 	}
 	return &Masker{
 		engine: engine,
@@ -89,12 +121,15 @@ func (m *Masker) MaskField(column string, text string) (string, int) {
 				return strings.Repeat("*", n), 1
 			}
 			return string(runes[:2]) + "****" + string(runes[n-2:]), 1
-		case ModeHMAC:
+		case ModeHMAC, ModeFPE:
 			// Use a column-independent "FORCE" domain and collapsed lowercase whitespace so
 			// equivalent values across differently named columns (e.g. users.customer_name vs
 			// orders.buyer_name) produce the exact same pseudonym for cross-table JOINs.
 			norm := strings.Join(strings.Fields(strings.ToLower(text)), " ")
-			return "FIELD_" + m.hmacHex("FORCE", norm), 1
+			if m.mode == ModeFPE {
+				return "F_" + m.hmacHex("FORCE", norm)[:12], 1
+			}
+			return "FIELD_" + m.keyTag() + m.hmacHex("FORCE", norm), 1
 		}
 	}
 	return m.MaskString(text)
@@ -148,12 +183,16 @@ func (m *Masker) transform(f detector.Finding) string {
 	case ModeHMAC:
 		norm := normalizeForJoin(f.RuleID, f.Value)
 		digest := m.hmacHex(f.RuleID, norm)
+		tag := m.keyTag()
 		if m.policy != nil {
 			if customPrefix := m.policy.MaskPrefixFor(f.RuleID); customPrefix != "" {
-				return customPrefix + digest
+				return customPrefix + tag + digest
 			}
 		}
-		return formatPreservingToken(f.RuleID, digest)
+		return formatPreservingToken(f.RuleID, tag+digest)
+	case ModeFPE:
+		norm := normalizeForJoin(f.RuleID, f.Value)
+		return m.formatPreservingFPE(f.RuleID, f.Value, norm)
 	default:
 		return "[REDACTED]"
 	}
@@ -194,15 +233,93 @@ func normalizeForJoin(ruleID string, val string) string {
 	}
 }
 
-// hmacHex computes HMAC-SHA256(key, ruleID + ":" + normalizedValue) and returns the first 32 hex chars (128 bits).
-// 128-bit truncation keeps Birthday Paradox collision probability below 1.5e-25 even at 10M distinct values.
-// Prefixing ruleID domain-separates hashes across different PII types.
-func (m *Masker) hmacHex(ruleID string, normalized string) string {
+func (m *Masker) keyTag() string {
+	if m.keyID == "" {
+		return ""
+	}
+	return m.keyID + "_"
+}
+
+func (m *Masker) hmacBytes(ruleID string, normalized string) []byte {
 	mac := hmac.New(sha256.New, m.key)
 	mac.Write([]byte(ruleID))
+	if m.keyID != "" {
+		mac.Write([]byte("@"))
+		mac.Write([]byte(m.keyID))
+	}
 	mac.Write([]byte(":"))
 	mac.Write([]byte(normalized))
-	return hex.EncodeToString(mac.Sum(nil))[:32]
+	return mac.Sum(nil)
+}
+
+// hmacHex computes HMAC-SHA256(key, ruleID[@keyID] + ":" + normalizedValue) and returns 32 hex chars (128 bits).
+// 128-bit truncation keeps Birthday Paradox collision probability below 1.5e-25 even at 10M distinct values.
+func (m *Masker) hmacHex(ruleID string, normalized string) string {
+	return hex.EncodeToString(m.hmacBytes(ruleID, normalized))[:32]
+}
+
+// hmacDigits maps deterministic HMAC-SHA256 bytes into n decimal digits ('0'-'9').
+func (m *Masker) hmacDigits(ruleID string, normalized string, n int) string {
+	raw := m.hmacBytes(ruleID, normalized)
+	out := make([]byte, n)
+	for i := 0; i < n; i++ {
+		out[i] = '0' + (raw[i%len(raw)] % 10)
+	}
+	return string(out)
+}
+
+// formatPreservingFPE produces deterministic, exact-width synthetic tokens for legacy fixed-width
+// banking columns (e.g. CHAR(14) Egyptian NID, VARCHAR(16) PAN, VARCHAR(11) mobile, CHAR(11) SSN)
+// using safe non-retriggering prefixes so re-scanning remains 100% idempotent.
+// Trade-off: fixed decimal widths carry lower entropy (~43-46 bits) than default 128-bit ModeHMAC.
+func (m *Masker) formatPreservingFPE(ruleID string, orig string, normalized string) string {
+	switch ruleID {
+	case "PII004": // Exact 14 digits; leading '9' is never a valid Egyptian century ('2'/'3') nor ISO card prefix.
+		return "9" + m.hmacDigits("FPE_PII004", normalized, 13)
+	case "PII001": // Exact same digit count (13-19) & separator ('-' or ' '); leading "99" + guaranteed non-Luhn.
+		nDigits := 0
+		sep := byte(0)
+		normOrig := detector.NormalizeArabicDigits(orig)
+		for i := 0; i < len(normOrig); i++ {
+			c := normOrig[i]
+			if c >= '0' && c <= '9' {
+				nDigits++
+			} else if (c == '-' || c == ' ') && sep == 0 {
+				sep = c
+			}
+		}
+		if nDigits < 13 {
+			nDigits = 16
+		}
+		rawDigits := []byte("99" + m.hmacDigits("FPE_PII001", normalized, nDigits-2))
+		// Guarantee non-Luhn so masked PAN can NEVER re-trigger Luhn or card validators.
+		if detector.IsValidLuhn(string(rawDigits)) {
+			rawDigits[len(rawDigits)-1] = '0' + ((rawDigits[len(rawDigits)-1]-'0'+1) % 10)
+		}
+		if sep == 0 {
+			return string(rawDigits)
+		}
+		var grouped strings.Builder
+		for i, b := range rawDigits {
+			if i > 0 && i%4 == 0 {
+				grouped.WriteByte(sep)
+			}
+			grouped.WriteByte(b)
+		}
+		return grouped.String()
+	case "PII005": // Egyptian mobile -> exact 11 digits starting with "019" (unassigned carrier, idempotent).
+		if strings.HasPrefix(normalized, "+20") {
+			return "019" + m.hmacDigits("FPE_PII005", normalized, 8)
+		}
+		return "+999" + m.hmacDigits("FPE_PII005", normalized, 9)
+	case "PII010": // US SSN -> exact 11-char AAA-GG-SSSS with SSA-forbidden 9xx area code (idempotent).
+		d := m.hmacDigits("FPE_PII010", normalized, 8)
+		return "9" + d[0:2] + "-" + d[2:4] + "-" + d[4:8]
+	case "PII003": // Compact email (31 chars, fits VARCHAR(32)) using RFC 2606 .invalid.
+		return "u_" + m.hmacHex("FPE_PII003", normalized)[:16] + "@anon.invalid"
+	default:
+		return formatPreservingToken(ruleID, m.keyTag()+m.hmacHex(ruleID, normalized))
+	}
 }
 
 // formatPreservingToken outputs schema-friendly 128-bit pseudonyms that pass downstream validators
@@ -264,6 +381,9 @@ func (m *Masker) MaskCSV(r io.Reader, w io.Writer) (Stats, error) {
 	cr.ReuseRecord = true
 
 	for {
+		if m.sampleLimit > 0 && stats.RowsProcessed >= m.sampleLimit {
+			break
+		}
 		row, err := cr.Read()
 		if err == io.EOF {
 			break
@@ -298,6 +418,9 @@ func (m *Masker) MaskJSONL(r io.Reader, w io.Writer) (Stats, error) {
 	var stats Stats
 
 	for {
+		if m.sampleLimit > 0 && stats.RowsProcessed >= m.sampleLimit {
+			break
+		}
 		line, err := br.ReadBytes('\n')
 		if len(line) == 0 && err == io.EOF {
 			break
@@ -376,6 +499,9 @@ func (m *Masker) MaskText(r io.Reader, w io.Writer) (Stats, error) {
 	var stats Stats
 
 	for {
+		if m.sampleLimit > 0 && stats.RowsProcessed >= m.sampleLimit {
+			break
+		}
 		line, err := br.ReadString('\n')
 		if len(line) == 0 && err == io.EOF {
 			break
