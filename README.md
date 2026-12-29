@@ -7,24 +7,78 @@
 [![Go](https://img.shields.io/badge/Go-1.26+-00ADD8.svg)](https://go.dev/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-`piism` is a Go CLI for scanning Parquet, CSV, JSONL, cloud storage (`s3://`, `gs://`, `az://`), and PostgreSQL for PII and hardcoded credentials, and pseudonymizing matches with deterministic 128-bit `HMAC-SHA256` so cross-table `JOIN`s continue to match.
+## Now Scanning
 
-It compiles to a single static binary with no external runtime dependencies and runs offline. Alongside standard GDPR and PCI-DSS checks, it includes regional validators for Egypt and MENA banking data: Egyptian National IDs, Meeza (`5078`) and Mada (`9682`) cards, 25-country IBANs, and Eastern Arabic (`٠-٩`) / Persian (`۰-۹`) numerals.
+![Parquet](https://img.shields.io/badge/Apache_Parquet-50A6E0?style=flat-square&logo=apacheparquet&logoColor=white)
+![CSV](https://img.shields.io/badge/CSV_%2F_TSV-2F855A?style=flat-square)
+![JSONL](https://img.shields.io/badge/JSONL_%2F_NDJSON-334155?style=flat-square&logo=json&logoColor=white)
+![GZIP](https://img.shields.io/badge/GZIP_(.gz)-475569?style=flat-square)
+![S3](https://img.shields.io/badge/Amazon_S3_%2F_R2_%2F_MinIO-FF9900?style=flat-square&logo=amazons3&logoColor=white)
+![GCS](https://img.shields.io/badge/Google_Cloud_Storage-4285F4?style=flat-square&logo=googlecloudstorage&logoColor=white)
+![Azure Blob](https://img.shields.io/badge/Azure_Blob-0078D4?style=flat-square&logo=microsoftazure&logoColor=white)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL_(Read--Only)-336791?style=flat-square&logo=postgresql&logoColor=white)
 
-## Install
+## What is `piism`?
+
+`piism` is an offline-first Go CLI for PII discovery, mathematical validation, and deterministic `HMAC-SHA256` pseudonymization across data files, cloud object storage, and PostgreSQL. It ships as a single static binary with no external runtime dependencies and includes regional banking rules for Egypt and MENA alongside GDPR and PCI-DSS checks.
+
+### Discovery
+Streams local Parquet, CSV, JSONL, `.gz` archives, logs, `stdin`, cloud objects (`s3://`, `gs://`, `az://` using HTTP `206 Range` reads for uncompressed Parquet), and read-only PostgreSQL tables. Supports SARIF 2.1.0 for GitHub Code Scanning, offline Markdown/HTML compliance reports, and `piism init --from-scan` policy scaffolding.
+
+### Validation
+Every regex candidate passes a mathematical or domain validator before reporting to cut down false positives on order and batch IDs: ISO/IEC 7812 BIN/IIN + Luhn (including Egypt Meeza `5078` and Saudi Mada `9682`), 25-country IBAN ISO 7064 MOD-97, Egyptian National ID calendar DOB + governorate codes, HMRC/SSA checks, Shannon entropy, and Eastern Arabic (`٠-٩`) / Persian (`۰-۹`) digit normalization.
+
+### Join-Safe Pseudonymization
+Masks only verified sensitive spans with 128-bit keyed `HMAC-SHA256` using an env-only secret key (`PIISM_KEY`). Formatting differences are canonicalized before hashing (`Ahmed@NBK.com` = `ahmed@nbk.com`, `+20 10-1234-5678` = `01012345678` = `٠١٠١٢٣٤٥٦٧٨`, `٣٠١...` = `301...`, and `force_mask_columns` across tables) while keeping non-string Parquet columns (`INT64`, `DATE`, `TIMESTAMP`, `DECIMAL`, `UUID`, `NULL`, Struct, `LIST`) intact.
+
+## Demo
+
+Try it in 10 seconds against the bundled sample fixtures (`examples/`):
 
 ```bash
 go install github.com/Ahmed-Gomaa1/piism/cmd/piism@latest
+piism scan examples/
+```
+
+Or inside an air-gapped container (`FROM scratch`, no network):
+
+```bash
+docker build -t piism .
+docker run --rm --network=none -v "$PWD:/data:ro" piism scan /data/examples
+```
+
+Example terminal output (truncated for brevity; matched values are partially redacted in logs by default):
+
+```text
+$ piism scan examples/
+[LEAK DETECTED] piism found 10 issue(s) (10 failing) across 3 source(s) (8 rows, 3 worker(s) in 2ms):
+
+SOURCE                     ROW    COLUMN                 RULE     CATEGORY   PREVIEW
+--------------------------------------------------------------------------------------------
+app.log                    2      line                   PII008   SECRET     sk_****zT6
+events.jsonl               1      customer.billing.iban  PII002   FINANCIAL  DE8**** 00
+transactions.csv           2      customer_email         PII003   PII        ahm****com
+transactions.csv           2      swift_notes            PII002   FINANCIAL  EG3****002
+transactions.csv           4      swift_notes            PII001   FINANCIAL  453****366
+... (5 more matches truncated)
 ```
 
 Prebuilt static binaries for Linux, macOS, and Windows are attached to [Releases](https://github.com/Ahmed-Gomaa1/piism/releases).
 
-To run inside an air-gapped container (`FROM scratch`):
+## Architecture Overview
 
-```bash
-docker build -t piism .
-docker run --rm --network=none -v "$PWD:/data:ro" piism scan /data
-```
+![piism Architecture Overview](docs/assets/architecture-overview.svg)
+
+| Package | Responsibility |
+| :--- | :--- |
+| `cmd/piism` | Subcommands (`scan`, `mask`, `init`, `rules`, `version`), flags, and exit codes (`0`/`1`/`2`) |
+| `internal/source` | Pure-Go AWS SigV4, GCS, Azure Blob, HTTP Range `io.ReaderAt` + `ETag`, and read-only Postgres sampler |
+| `internal/reader` | Streaming row readers (`CSV` ReuseRecord, nested `JSONL` >64KB, `Text`, schema-aware `Parquet`) |
+| `internal/engine` | Bounded goroutine worker pool, `.gz` streaming, column header capture, deterministic report sorting |
+| `internal/detector` | 14 built-in rules, Arabic/Persian digit offset mapping, fuzz-verified `preCheck`, stack-allocated math validators |
+| `internal/masker` | Join-safe canonicalization, 128-bit HMAC pseudonymization, schema-preserving Parquet 50K row-group writer |
+| `internal/config` | `piism.yaml` loader, custom regex compilation, English/Arabic KYC column-name heuristics |
+| `internal/report` | SARIF 2.1.0 and XSS-escaped HTML/Markdown compliance audit generators |
 
 ## Usage
 
@@ -44,30 +98,14 @@ piism scan --sample 500 s3://my-bucket/staging/users.parquet
 piism scan --sample 500 --table public.customers postgres://ro_user:pass@host:5432/db
 ```
 
-Example terminal output (truncated for brevity; matched values are partially redacted in logs by default):
-
-```text
-$ piism scan examples/
-[LEAK DETECTED] piism found 10 issue(s) (10 failing) across 3 source(s) (8 rows, 3 worker(s) in 2ms):
-
-SOURCE                     ROW    COLUMN                 RULE     CATEGORY   PREVIEW
---------------------------------------------------------------------------------------------
-app.log                    2      line                   PII008   SECRET     sk_****zT6
-events.jsonl               1      customer.billing.iban  PII002   FINANCIAL  DE8**** 00
-transactions.csv           2      customer_email         PII003   PII        ahm****com
-transactions.csv           2      swift_notes            PII002   FINANCIAL  EG3****002
-transactions.csv           4      swift_notes            PII001   FINANCIAL  453****366
-... (5 more matches truncated)
-```
-
 ### Pseudonymize data (`mask`)
 
-HMAC keys are read from environment variables only (`PIISM_KEY` by default; `PIISM_SALT` and `--salt-env` are kept as backwards-compatible aliases). Inline key flags are intentionally omitted so keys do not end up in shell history or process listings.
+HMAC keys are read from environment variables only (`PIISM_KEY` by default; `PIISM_SALT` and `--salt-env` remain supported as aliases). Inline key flags are intentionally omitted so secrets stay out of shell history and process listings.
 
 ```bash
 export PIISM_KEY="your-staging-secret-key"
 
-# Mask Parquet while preserving non-string types (INT64, DATE, TIMESTAMP, DECIMAL, UUID, NULL, Struct, LIST)
+# Mask Parquet while preserving non-string column types
 piism mask --mode hmac -o safe.parquet data/customers.parquet
 
 # Also force-mask columns matching common English/Arabic KYC headers (customer_name, street_address, اسم_العميل, ...)
@@ -91,19 +129,11 @@ piism init --from-scan data/customers.parquet -o piism.yaml
 piism rules
 ```
 
-## Deterministic masking and join behavior
+## Token format and key rotation
 
-Before computing `HMAC-SHA256`, `piism` normalizes formatting differences so matching keys across separate CSV and Parquet files hash to the same 128-bit token:
+Tokens are 36 to 47 characters long (`NID_<32hex>` = 36, `CARD_`/`IBAN_` = 37, `PHONE_` = 38, `u_<32hex>@anon.invalid` = 47). Widen fixed-width downstream columns (`CHAR(14)`, `VARCHAR(20)`) to at least `VARCHAR(64)` before loading masked data.
 
-- Emails are lowercased (`Ahmed@NBK.com` and `ahmed@nbk.com` -> same `u_<32hex>@anon.invalid`).
-- Cards, IBANs, and UK NINOs strip spaces and hyphens.
-- Eastern Arabic (`٠-٩`) and Persian (`۰-۹`) digits normalize to ASCII (`٣٠١٠٥١٥٠١٠١٢٣٤` and `30105150101234` -> same `NID_<32hex>`).
-- Local Egyptian mobiles (`01012345678`, `010-1234-5678`, `٠١٠١٢٣٤٥٦٧٨`, `002010...`) normalize to `+201012345678`.
-- `force_mask_columns` hashes under a column-independent domain, so `users.customer_name` and `orders.buyer_name` produce the same `FIELD_<32hex>` token.
-
-Tokens are 36 to 47 characters long (`NID_<32hex>` = 36, `CARD_`/`IBAN_` = 37, `PHONE_` = 38, `u_<32hex>@anon.invalid` = 47). Downstream fixed-width columns such as `CHAR(14)` or `VARCHAR(20)` must be widened to at least `VARCHAR(64)`.
-
-> Upgrading from `v0.5.0`: `v0.6.0+` switched from 40/48-bit tokens to 128-bit tokens and unified phone/force-mask canonicalization. Datasets masked with `v0.5.0` will not join with `v0.6.0+`. Similarly, rotating `PIISM_KEY` intentionally produces new digests, so joined tables must be re-masked together under the new key.
+> Upgrading from `v0.5.0`: `v0.6.0+` switched from 40/48-bit tokens to 128-bit tokens and unified phone/force-mask canonicalization. Datasets masked with `v0.5.0` will not join with `v0.6.0+`. Rotating `PIISM_KEY` intentionally produces new digests, so joined tables must be re-masked together under the new key.
 
 ## Configuration (`piism.yaml`)
 
@@ -168,38 +198,6 @@ Filter at runtime with `--only PII001,PII002` or `--exclude PII014`.
   with:
     sarif_file: piism.sarif
 ```
-
-## Architecture
-
-Data flows through five decoupled layers with no shared mutable state across workers:
-
-```text
-cmd/piism          CLI parsing, env-only key loading (PIISM_KEY), exit codes (0/1/2)
-    │
-    ▼
-internal/source    Local files, Postgres (read-only), S3/GCS/Azure (HTTP 206 Range + ETag)
-internal/reader    Unified Stream interface (CSV ReuseRecord, JSONL >64KB, Parquet row groups)
-    │
-    ▼
-internal/engine    Bounded goroutine worker pool, .gz streaming, piism.yaml policy & --sample
-    │
-    ▼
-internal/detector  Arabic/Persian digit map -> O(1) fuzz-verified preCheck -> regex + math guards
-    │
-    ├──► internal/report   SARIF 2.1.0, Markdown & offline HTML compliance reports
-    └──► internal/masker   Canonicalize -> 128-bit HMAC-SHA256 -> surgical UTF-8 / Parquet 50K RG write
-```
-
-| Package | Responsibility |
-| :--- | :--- |
-| `cmd/piism` | Subcommands (`scan`, `mask`, `init`, `rules`, `version`) and flag handling |
-| `internal/source` | Pure-Go AWS SigV4, GCS, Azure Blob, HTTP Range `io.ReaderAt`, and read-only Postgres sampler |
-| `internal/reader` | Streaming row readers (`CSV`, nested `JSONL`, `Text`, schema-aware `Parquet`) |
-| `internal/engine` | Concurrent file worker pool, column header capture, deterministic report sorting |
-| `internal/detector` | 14 built-in rules, stack-allocated Luhn/IBAN validators, Arabic/Persian digit offset mapping |
-| `internal/masker` | Join-safe canonicalization, 128-bit HMAC pseudonymization, schema-preserving Parquet writer |
-| `internal/config` | `piism.yaml` loader, custom regex compilation, English/Arabic KYC column-name heuristics |
-| `internal/report` | SARIF 2.1.0 and XSS-escaped HTML/Markdown compliance audit generators |
 
 ## Performance
 
