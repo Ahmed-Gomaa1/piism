@@ -45,7 +45,7 @@ Uncompressed remote Parquet objects (`s3://`, `gs://`, `az://`, `http(s)://`) ar
 - Test: `go test -v -run TestRemoteParquetHTTPRangeReaderPartialFetch ./internal/source`
 - Result on a `1,031,088`-byte (`1.03 MB`), 20-row-group Parquet object sampled for 5 rows:
   - **Bytes fetched:** `196,608` bytes (**`19.1%`** of total object size) across **3 HTTP `206 Partial Content`** requests.
-- Verified in CI against a live **MinIO** S3-compatible server (`TestIntegrationRealMinIOS3Parquet`) alongside live **PostgreSQL 16** (`TestIntegrationRealPostgres`).
+- Verified in CI against live **PostgreSQL 16**, **RustFS** (S3-compatible), **`fake-gcs-server`** (GCS), and **Azurite** (Azure Blob) containers (`internal/source/integration_test.go`).
 
 ---
 
@@ -54,7 +54,7 @@ Uncompressed remote Parquet objects (`s3://`, `gs://`, `az://`, `http(s)://`) ar
 To prove that the `preCheck` fast-path never drops or alters findings compared to running all 14 regexes unconditionally:
 
 - Command: `go test -fuzz=FuzzPreCheckLossless -fuzztime=10s ./internal/detector`
-- Coverage: **100,000+ cumulative mutated inputs** across ASCII and Eastern Arabic (`٠-٩`) seeds, comparing `eng.scan(input, true)` vs `eng.scan(input, false)` with **`0` divergences**.
+- Coverage: **100,000+ cumulative mutated inputs** across ASCII, Eastern Arabic (`٠-٩`), and Persian (`۰-۹`) seeds, comparing `eng.scan(input, true)` vs `eng.scan(input, false)` with **`0` divergences**.
 
 ---
 
@@ -81,4 +81,4 @@ python docs/eval/run_eval.py --piism ./piism --with-presidio
 | **In-scope structured banking PII (incl. `٠-٩`)** | 190 (90 pos / 100 neg) | 90 | 100 | 0 | 0 | `100.0%` | `100.0%` | `100.0%` |
 | **Overall incl. free-text names & addresses** | 200 (100 pos / 100 neg) | 90 | 100 | 0 | 10 | `100.0%` | `90.0%` | `94.7%` |
 
-*Disclosure:* This is a synthetic evaluation suite constructed for banking formats and known edge cases, not a production customer dataset. The 10 false negatives in the overall slice are all free-text Arabic/English names and addresses that require `force_mask_columns` (for structured tables) or an external NER engine (for unstructured prose).
+*Author-bias disclosure:* This dataset was authored alongside the detector rules as a reproducible baseline and regression suite — not an unbiased third-party accuracy study on production banking data. Independent practitioner-contributed test cases are welcome. When run with `--with-presidio`, `run_eval.py` reports a fair shared-entity-types-only comparison (`card`, `iban`, `email`, `phone`, `us_ssn`, `uk_nino`, `public_ip`) separately from Egypt-specific rules and free-text NER cases. The 10 false negatives in the overall slice are all free-text Arabic/English names and addresses that require `force_mask_columns` (for structured tables) or an external NER engine (for unstructured prose).

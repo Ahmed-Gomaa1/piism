@@ -34,7 +34,7 @@ jobs:
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/piism-windows-amd64.exe ./cmd/piism
           ls -lh dist/
 
-  integration-postgres-minio:
+  integration-db-and-cloud-emulators:
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -57,26 +57,40 @@ jobs:
         with:
           go-version: "1.26"
 
-      - name: Start MinIO (S3-compatible) container
+      - name: Start RustFS (S3), fake-gcs-server (GCS), and Azurite (Azure Blob) emulators
         run: |
-          docker run -d --name minio-ci -p 9000:9000 \
-            -e MINIO_ROOT_USER=piismminio \
-            -e MINIO_ROOT_PASSWORD=piismminiopassword \
-            minio/minio server /data
+          docker run -d --name rustfs-ci -p 9000:9000 \
+            -e RUSTFS_ACCESS_KEY=rustfsadmin \
+            -e RUSTFS_SECRET_KEY=rustfssecret \
+            rustfs/rustfs:latest
+
+          docker run -d --name gcs-ci -p 4443:4443 \
+            fsouza/fake-gcs-server:latest -scheme http -port 4443
+
+          docker run -d --name azurite-ci -p 10000:10000 \
+            mcr.microsoft.com/azure-storage/azurite:latest \
+            azurite-blob --blobHost 0.0.0.0 --blobPort 10000 --loose
+
           for i in $(seq 1 30); do
-            if curl -sf http://127.0.0.1:9000/minio/health/live; then
-              echo "MinIO ready"
+            if curl -sf http://127.0.0.1:4443/storage/v1/b >/dev/null && \
+               (echo >/dev/tcp/127.0.0.1/9000) 2>/dev/null && \
+               (echo >/dev/tcp/127.0.0.1/10000) 2>/dev/null; then
+              echo "All cloud storage emulators ready"
               break
             fi
             sleep 1
           done
 
-      - name: Run live PostgreSQL 16 & MinIO S3 Parquet Range integration tests
+      - name: Run live PostgreSQL 16 + S3 (RustFS) + GCS + Azure (Azurite) Parquet Range tests
         env:
           PIISM_TEST_POSTGRES_URI: postgres://piism_user:piism_ci_password@127.0.0.1:5432/bank_ci?sslmode=disable
           PIISM_TEST_S3_URI: s3://piism-ci/exports/bank_customers.parquet
           AWS_ENDPOINT_URL: http://127.0.0.1:9000
-          AWS_ACCESS_KEY_ID: piismminio
-          AWS_SECRET_ACCESS_KEY: piismminiopassword
+          AWS_ACCESS_KEY_ID: rustfsadmin
+          AWS_SECRET_ACCESS_KEY: rustfssecret
           AWS_REGION: us-east-1
+          PIISM_TEST_GCS_URI: gs://piism-ci/exports/bank_customers.parquet
+          GCS_ENDPOINT_URL: http://127.0.0.1:4443
+          PIISM_TEST_AZURE_URI: az://devstoreaccount1/piism-ci/exports/bank_customers.parquet
+          AZURE_BLOB_ENDPOINT_URL: http://127.0.0.1:10000/devstoreaccount1
         run: go test -v -run TestIntegration ./internal/source

@@ -237,27 +237,40 @@ force_mask_columns:
 		t.Errorf("expected 32-hex (128-bit) FIELD_ token, got %q", tokUsers)
 	}
 
-	// 3. Eastern Arabic numerals (٠-٩) must detect, surgically mask preserving Arabic prose,
-	// AND produce the EXACT SAME 128-bit HMAC tokens as ASCII digits for cross-system JOINs!
+	// 3. Eastern Arabic (٠-٩) AND Persian/Extended Arabic-Indic (۰-۹) numerals must detect,
+	// surgically mask preserving surrounding UTF-8 prose, AND produce the EXACT SAME 128-bit
+	// HMAC tokens as ASCII digits for cross-system JOINs!
 	arabicNote := "الرقم القومي ٣٠١٠٥١٥٠١٠١٢٣٤ وموبايل ٠١٠١٢٣٤٥٦٧٨ وكارت ٤٥٣٢-٠١٥١-١٢٨٣-٠٣٦٦"
+	persianNote := "کد ملی ۳۰۱۰۵۱۵۰۱۰۱۲۳۴ شماره ۰۱۰۱۲۳۴۵۶۷۸ کارت ۴۵۳۲-۰۱۵۱-۱۲۸۳-۰۳۶۶"
 	asciiNote := "NID 30105150101234 phone +20 10-1234-5678 card 4532-0151-1283-0366"
 	maskedArabic, cntAr := m.MaskString(arabicNote)
+	maskedPersian, cntFa := m.MaskString(persianNote)
 	maskedASCII, cntEn := m.MaskString(asciiNote)
-	if cntAr != 3 || cntEn != 3 {
-		t.Fatalf("expected 3 masked tokens in both Arabic (%d) and ASCII (%d) notes: ar=%q en=%q", cntAr, cntEn, maskedArabic, maskedASCII)
+	if cntAr != 3 || cntFa != 3 || cntEn != 3 {
+		t.Fatalf("expected 3 masked tokens in Arabic (%d), Persian (%d), and ASCII (%d) notes: ar=%q fa=%q en=%q",
+			cntAr, cntFa, cntEn, maskedArabic, maskedPersian, maskedASCII)
 	}
 	if !strings.Contains(maskedArabic, "الرقم القومي NID_") || !strings.Contains(maskedArabic, "وموبايل PHONE_") || !strings.Contains(maskedArabic, "وكارت CARD_") {
 		t.Errorf("Arabic prose or surgical masking damaged: %q", maskedArabic)
 	}
-	// Extract the exact NID, PHONE, and CARD tokens from ASCII output and verify they match Arabic output identically!
+	if !strings.Contains(maskedPersian, "کد ملی NID_") || !strings.Contains(maskedPersian, "شماره PHONE_") || !strings.Contains(maskedPersian, "کارت CARD_") {
+		t.Errorf("Persian prose or surgical masking damaged: %q", maskedPersian)
+	}
+	// Extract the exact NID, PHONE, and CARD tokens from ASCII output and verify they match both Arabic & Persian outputs identically!
 	for _, field := range strings.Fields(maskedASCII) {
 		if strings.HasPrefix(field, "NID_") || strings.HasPrefix(field, "PHONE_") || strings.HasPrefix(field, "CARD_") {
 			if !strings.Contains(maskedArabic, field) {
 				t.Errorf("Eastern Arabic vs ASCII JOIN broken! missing %q in %q", field, maskedArabic)
 			}
+			if !strings.Contains(maskedPersian, field) {
+				t.Errorf("Persian vs ASCII JOIN broken! missing %q in %q", field, maskedPersian)
+			}
 		}
 	}
 	if leaks := eng.Scan(maskedArabic); len(leaks) != 0 {
 		t.Errorf("expected 0 leaks after masking Arabic-Indic text, got %+v", leaks)
+	}
+	if leaks := eng.Scan(maskedPersian); len(leaks) != 0 {
+		t.Errorf("expected 0 leaks after masking Persian-digit text, got %+v", leaks)
 	}
 }

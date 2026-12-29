@@ -144,7 +144,25 @@ def main():
     if args.with_presidio:
         try:
             p_det, p_ms = eval_presidio(records)
-            print_summary("Microsoft Presidio (default EN) — Overall (N=200)", score(records, p_det), p_ms)
+            # Fair apples-to-apples slice: ONLY entity categories supported by both piism and default Presidio EN
+            # (card, iban, email, phone, us_ssn, uk_nino, public_ip + all 100 negatives).
+            shared_pos_cats = {"card", "iban", "email", "phone", "us_ssn", "uk_nino", "public_ip"}
+            shared_records = []
+            shared_piism_det = {}
+            shared_presidio_det = {}
+            new_row = 0
+            for old_row, r in enumerate(records, start=1):
+                if (not r["expected_leak"]) or (r["category"] in shared_pos_cats):
+                    new_row += 1
+                    shared_records.append(r)
+                    if old_row in detected:
+                        shared_piism_det[new_row] = detected[old_row]
+                    if old_row in p_det:
+                        shared_presidio_det[new_row] = p_det[old_row]
+
+            print_summary(f"piism — Shared Entity Types Only (N={len(shared_records)})", score(shared_records, shared_piism_det), ms)
+            print_summary(f"Microsoft Presidio (default EN) — Shared Entity Types Only (N={len(shared_records)})", score(shared_records, shared_presidio_det), p_ms)
+            print_summary("Microsoft Presidio (default EN) — Full 200-Case Slice (incl. Arabic & NER)", score(records, p_det), p_ms)
         except ImportError:
             print("\n[INFO] presidio-analyzer not installed (pip install presidio-analyzer spacy) — skipping Presidio comparison.")
 

@@ -10,7 +10,7 @@
 
 **Offline-first Go CLI for banking & MENA/EU PII scanning and join-safe 128-bit `HMAC-SHA256` pseudonymization across Parquet, CSV, JSONL, Cloud Storage (`s3://`, `gs://`, `az://`), and PostgreSQL.**
 
-*Single static Linux/macOS/Windows binary · Air-gapped capable · Eastern Arabic numerals (`٠-٩`) · HTTP Range cloud Parquet · `piism.yaml` governance policies.*
+*Single static Linux/macOS/Windows binary · Air-gapped capable · Eastern Arabic (`٠-٩`) & Persian (`۰-۹`) numerals · HTTP Range cloud Parquet · `piism.yaml` governance policies.*
 
 ![piism terminal scan and join-safe mask demo](docs/assets/terminal-demo.svg)
 
@@ -89,10 +89,10 @@ Filter anytime with `--only PII001,PII002`, `--exclude PII014`, or a team `piism
 
 - **Pseudonymization, not Anonymization:** Keyed `HMAC-SHA256` output remains regulated personal data under **GDPR Art. 4(5)** and **Egypt PDPL (Law 151/2020)** while the secret key exists. Store keys outside masked datasets with strict access control.
 - **No ML / NER for Free-Text Names & Addresses:** Plain Arabic or English customer names and street addresses in unstructured prose are **not** auto-detected (measured as a `10%` recall gap on our 200-case eval set). Use `force_mask_columns` for structured name/address columns or pair with an NER engine for free text.
-- **Schema-Friendly String Tokens (Not Numeric Format-Preserving):** Masked outputs are `36–47` character prefixed strings (`CARD_...`, `NID_...`, `u_...@anon.invalid`), so numeric columns or strict fixed-length `VARCHAR` validators must be widened to string/`VARCHAR(64)`.
+- **Not Format-Preserving (Prefixed String Tokens):** Masked outputs are `36–47` character prefixed strings (`CARD_...`, `NID_...`, `u_...@anon.invalid`), not same-length numeric values. Numeric columns or fixed-width `VARCHAR` validators must be widened to string / `VARCHAR(64)`.
 - **Payment Card BIN Scope (`PII001`):** Validates Luhn + major ISO/IEC 7812 networks + Egypt Meeza (`5078xx`) + Saudi Mada (`9682xx`). Other proprietary domestic BIN ranges require a `custom_rules` entry in `piism.yaml`.
 - **`--sample N` Inspects Head Rows Only:** A clean sample of the first `N` rows does not guarantee rows `N+1..end` are leak-free.
-- **Cloud & Database Scope:** Uncompressed remote Parquet (`s3://`/`gs://`/`az://`) streams via HTTP `206 Range` requests; gzipped remote Parquet (`.parquet.gz`) still buffers in memory. CI verifies live **PostgreSQL 16** and **MinIO (S3-compatible)** containers; GCS (`gs://`) and Azure Blob (`az://`) are covered by HTTP mock tests.
+- **Cloud & Database Scope:** Uncompressed remote Parquet (`s3://`/`gs://`/`az://`) streams via HTTP `206 Range` requests; gzipped remote Parquet (`.parquet.gz`) still buffers in memory. CI verifies live **PostgreSQL 16**, **RustFS (S3)**, **`fake-gcs-server` (GCS)**, and **Azurite (Azure Blob)** emulators (not hosted production cloud accounts).
 
 ---
 
