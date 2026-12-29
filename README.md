@@ -33,6 +33,9 @@ docker run --rm --network=none -v "$PWD:/data:ro" piism scan /data/examples
 
 ![piism Architecture Overview](docs/assets/architecture-clean.svg)
 
+<details>
+<summary>Package map (8 Go packages)</summary>
+
 | Package | Responsibility |
 | :--- | :--- |
 | `cmd/piism` | Subcommands (`scan`, `mask`, `init`, `rules`, `version`), flags, and exit codes (`0`/`1`/`2`) |
@@ -42,7 +45,9 @@ docker run --rm --network=none -v "$PWD:/data:ro" piism scan /data/examples
 | `internal/detector` | 14 built-in rules, Arabic/Persian digit offset mapping, fuzz-verified `preCheck`, stack-allocated math validators |
 | `internal/masker` | Join-safe canonicalization, 128-bit HMAC pseudonymization, schema-preserving Parquet 50K row-group writer |
 | `internal/config` | `piism.yaml` loader, custom regex compilation, English/Arabic KYC column-name heuristics |
-| `internal/report` | SARIF 2.1.0 and XSS-escaped HTML/Markdown compliance audit generators |
+| `internal/report` | SARIF 2.1.0 and XSS-escaped HTML/Markdown report generators |
+
+</details>
 
 ## Usage
 
@@ -130,7 +135,7 @@ custom_rules:
 
 ## Built-in rules
 
-14 math-validated detectors ship out of the box (filter with `--only`, `--exclude`, or inspect via `piism rules`):
+14 built-in detectors ship out of the box (filter with `--only`, `--exclude`, or inspect via `piism rules`):
 
 - **Financial (PCI-DSS / Banking):** Payment cards with BIN/IIN + Luhn (incl. Egypt Meeza `5078`, Saudi Mada `9682`), 25-country EU/UK/MENA IBAN (`MOD-97`), and SWIFT/BIC (`ISO 9362`).
 - **Identity (GDPR / PDPL):** Egyptian National ID (calendar DOB + governorate codes), MENA/E.164 phone numbers, email, UK NINO, US SSN, public IPv4 — including Eastern Arabic (`٠-٩`) and Persian (`۰-۹`) numerals.
