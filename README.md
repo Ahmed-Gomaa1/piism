@@ -130,7 +130,14 @@ custom_rules:
 
 ## Built-in rules
 
-Filter at runtime with `--only PII001,PII002` or `--exclude PII014`.
+14 math-validated detectors ship out of the box (filter with `--only`, `--exclude`, or inspect via `piism rules`):
+
+- **Financial (PCI-DSS / Banking):** Payment cards with BIN/IIN + Luhn (incl. Egypt Meeza `5078`, Saudi Mada `9682`), 25-country EU/UK/MENA IBAN (`MOD-97`), and SWIFT/BIC (`ISO 9362`).
+- **Identity (GDPR / PDPL):** Egyptian National ID (calendar DOB + governorate codes), MENA/E.164 phone numbers, email, UK NINO, US SSN, public IPv4 — including Eastern Arabic (`٠-٩`) and Persian (`۰-۹`) numerals.
+- **Secrets:** AWS access keys, JWTs, Stripe/GitHub/Google API tokens (Shannon entropy gated), PEM private key headers, and DB connection URIs.
+
+<details>
+<summary>View all 14 built-in rules and validation checks</summary>
 
 | ID | Rule | Validation |
 | :--- | :--- | :--- |
@@ -148,6 +155,8 @@ Filter at runtime with `--only PII001,PII002` or `--exclude PII014`.
 | `PII012` | Private key header | PEM block headers (RSA, EC, DSA, OpenSSH, PGP) |
 | `PII013` | Database connection URI | Common DB schemes with credentials; ignores placeholder passwords |
 | `PII014` | Public IPv4 | Valid IPv4 excluding LAN, loopback, link-local, multicast, and RFC 5737 doc ranges |
+
+</details>
 
 ## GitHub Actions CI gate
 
