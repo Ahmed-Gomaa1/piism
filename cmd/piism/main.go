@@ -235,9 +235,7 @@ func runMask(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer)
 	cfgFlag := fsFlags.String("config", "", "Path to piism.yaml policy file (auto-detected if present)")
 	outPath := fsFlags.String("o", "", "Output file path (defaults to stdout for Unix piping)")
 	keyEnv := fsFlags.String("key-env", "PIISM_KEY", "Environment variable holding the HMAC-SHA256 secret key (falls back to PIISM_SALT)")
-	keyFlag := fsFlags.String("key", "", "Inline HMAC-SHA256 secret key (prefer --key-env so secrets stay out of shell history)")
 	saltEnv := fsFlags.String("salt-env", "", "Deprecated alias for --key-env")
-	saltFlag := fsFlags.String("salt", "", "Deprecated alias for --key")
 	onlyFlag := fsFlags.String("only", "", "Comma-separated rule IDs to mask (e.g. PII001,PII003)")
 	excludeFlag := fsFlags.String("exclude", "", "Comma-separated rule IDs to skip (e.g. PII014)")
 
@@ -251,11 +249,8 @@ func runMask(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer)
 		return 2
 	}
 
-	secretKey := *keyFlag
-	if secretKey == "" {
-		secretKey = *saltFlag
-	}
-	if secretKey == "" && *saltEnv != "" {
+	var secretKey string
+	if *saltEnv != "" {
 		secretKey = os.Getenv(*saltEnv)
 	}
 	if secretKey == "" {

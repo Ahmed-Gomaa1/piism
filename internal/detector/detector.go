@@ -319,11 +319,18 @@ func (e *Engine) Rules() []Rule {
 // Scan inspects a single text chunk (cell, JSON string, or log line) and returns
 // non-overlapping, verified Findings sorted by Start offset.
 func (e *Engine) Scan(text string) []Finding {
+	return e.scan(text, true)
+}
+
+func (e *Engine) scan(text string, usePreCheck bool) []Finding {
 	if len(text) == 0 {
 		return nil
 	}
 
-	st := analyzeText(text)
+	var st textStats
+	if usePreCheck {
+		st = analyzeText(text)
+	}
 
 	type candidate struct {
 		finding  Finding
@@ -334,7 +341,7 @@ func (e *Engine) Scan(text string) []Finding {
 
 	for i := range e.rules {
 		rule := &e.rules[i]
-		if rule.preCheck != nil && !rule.preCheck(text, &st) {
+		if usePreCheck && rule.preCheck != nil && !rule.preCheck(text, &st) {
 			continue
 		}
 		matches := rule.Pattern.FindAllStringIndex(text, -1)

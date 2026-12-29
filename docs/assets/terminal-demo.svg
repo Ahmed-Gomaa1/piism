@@ -67,7 +67,7 @@
   <text x="436" y="413" text-anchor="middle" class="pill" fill="#a78bfa">Air-Gapped Static Binary</text>
 
   <rect x="522" y="399" width="160" height="20" rx="10" fill="#1e293b"/>
-  <text x="602" y="413" text-anchor="middle" class="pill" fill="#fbbf24">90K rows/s · 29 MB RAM</text>
+  <text x="602" y="413" text-anchor="middle" class="pill" fill="#fbbf24">100K+ rows/s · 29 MB RAM</text>
 
   <rect x="693" y="399" width="163" height="20" rx="10" fill="#1e293b"/>
   <text x="774" y="413" text-anchor="middle" class="pill" fill="#f472b6">SARIF 2.1.0 + .gz Native</text>

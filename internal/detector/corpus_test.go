@@ -2,10 +2,11 @@ package detector
 
 import "testing"
 
-// TestBankingGoldenCorpusPrecisionRecall evaluates precision and recall across a labeled
-// 50-record synthetic Egyptian/MENA/EU banking corpus (25 positive leaks + 25 hard negatives).
-// All values are synthetic fixtures; no real personal data is used.
-func TestBankingGoldenCorpusPrecisionRecall(t *testing.T) {
+// TestBankingSyntheticRegressionSuite is a 52-fixture synthetic regression suite covering
+// Egyptian/MENA/EU banking formats (27 positive cases + 25 hard negatives).
+// Note: Passing a synthetic regression suite guards against rule regressions; it is NOT a
+// substitute for real-world precision/recall evaluation on production datasets.
+func TestBankingSyntheticRegressionSuite(t *testing.T) {
 	type corpusCase struct {
 		name     string
 		text     string
@@ -13,9 +14,11 @@ func TestBankingGoldenCorpusPrecisionRecall(t *testing.T) {
 	}
 
 	cases := []corpusCase{
-		// --- 25 Positive Banking & Compliance Cases (True Positives) ---
+		// --- 27 Positive Banking & Compliance Cases (Synthetic Fixtures) ---
 		{"visa pan grouped", "Settlement card 4532-0151-1283-0366 approved", "PII001"},
 		{"mastercard pan spaced", "POS charge 5425 2334 3010 9903 Cairo", "PII001"},
+		{"egypt meeza pan 507803", "Meeza card 5078-0300-0000-0003 paid", "PII001"},
+		{"saudi mada pan 9682", "Mada card 9682-0100-0000-0005 paid", "PII001"},
 		{"egyptian iban compact", "Beneficiary EG380019000500000000263180002 NBE", "PII002"},
 		{"saudi iban compact", "KSA transfer SA0380000000608010167519", "PII002"},
 		{"german iban grouped", "SEPA wire DE89 3704 0044 0532 0130 00", "PII002"},
@@ -103,8 +106,6 @@ func TestBankingGoldenCorpusPrecisionRecall(t *testing.T) {
 		}
 	}
 
-	precision := float64(tp) / float64(tp+fp) * 100
-	recall := float64(tp) / float64(tp+fn) * 100
-	t.Logf("Synthetic Banking Golden Corpus (N=%d): TP=%d TN=%d FP=%d FN=%d | Precision=%.1f%% Recall=%.1f%%",
-		len(cases), tp, tn, fp, fn, precision, recall)
+	t.Logf("Synthetic Banking Regression Suite (N=%d): matched=%d/%d clean=%d/%d FP=%d FN=%d",
+		len(cases), tp, tp+fn, tn, tn+fp, fp, fn)
 }

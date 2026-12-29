@@ -55,8 +55,10 @@ var validEgyptianGovCodes = map[string]bool{
 
 // IsValidCardPAN verifies a payment card PAN using both:
 //  1. Official ISO/IEC 7812 IIN/BIN network prefix & length rules (Visa, Mastercard, Amex,
-//     Discover, UnionPay, JCB, Diners Club, Maestro, and Egypt Meeza 5078).
+//     Discover, UnionPay, JCB, Diners Club, Maestro, Egypt Meeza 5078, and Saudi Mada 9682).
 //  2. Luhn (mod-10) checksum validation (0 heap allocations).
+//
+// Proprietary domestic card ranges outside these prefixes can be added via custom_rules in piism.yaml.
 func IsValidCardPAN(raw string) bool {
 	var digits [19]byte
 	n := 0
@@ -97,8 +99,10 @@ func matchesCardNetwork(d []byte) bool {
 		return n >= 16 && n <= 19
 	case p4 >= 3528 && p4 <= 3589: // JCB
 		return n >= 16 && n <= 19
-	case p2 == 50 || (p2 >= 56 && p2 <= 58) || p2 == 63 || p2 == 67: // Maestro / Egypt Meeza (5078)
+	case p2 == 50 || (p2 >= 56 && p2 <= 58) || p2 == 63 || p2 == 67: // Maestro / Egypt Meeza (5078xx)
 		return n >= 16 && n <= 19
+	case p4 == 9682: // Saudi Mada domestic proprietary BINs (9682xx)
+		return n == 16
 	case (p3 >= 300 && p3 <= 305) || p2 == 36 || p2 == 38: // Diners Club
 		return n == 14
 	default:
