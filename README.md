@@ -44,7 +44,7 @@ piism scan --sample 500 s3://my-bucket/staging/users.parquet
 piism scan --sample 500 --table public.customers postgres://ro_user:pass@host:5432/db
 ```
 
-Example terminal output (matched values are partially redacted in logs by default):
+Example terminal output (truncated for brevity; matched values are partially redacted in logs by default):
 
 ```text
 $ piism scan examples/
@@ -57,6 +57,7 @@ events.jsonl               1      customer.billing.iban  PII002   FINANCIAL  DE8
 transactions.csv           2      customer_email         PII003   PII        ahm****com
 transactions.csv           2      swift_notes            PII002   FINANCIAL  EG3****002
 transactions.csv           4      swift_notes            PII001   FINANCIAL  453****366
+... (5 more matches truncated)
 ```
 
 ### Pseudonymize data (`mask`)
@@ -170,7 +171,7 @@ Filter at runtime with `--only PII001,PII002` or `--exclude PII014`.
 
 ## Performance
 
-Median across 3 single-file CLI runs on `Intel Core i7-7820HQ @ 2.90 GHz` (4-column synthetic banking datasets, all 14 built-in rules active):
+Median across 3 single-file CLI runs measured on `v0.7.0` (core scan/mask path unchanged in `v0.8.0`) on `Intel Core i7-7820HQ @ 2.90 GHz` (4-column synthetic banking datasets, all 14 built-in rules active):
 
 | Command | Rows | Input size | Median time | Throughput | Peak RAM (OS) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
