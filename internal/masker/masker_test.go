@@ -236,4 +236,28 @@ force_mask_columns:
 	if len(strings.TrimPrefix(tokUsers, "FIELD_")) != 32 {
 		t.Errorf("expected 32-hex (128-bit) FIELD_ token, got %q", tokUsers)
 	}
+
+	// 3. Eastern Arabic numerals (٠-٩) must detect, surgically mask preserving Arabic prose,
+	// AND produce the EXACT SAME 128-bit HMAC tokens as ASCII digits for cross-system JOINs!
+	arabicNote := "الرقم القومي ٣٠١٠٥١٥٠١٠١٢٣٤ وموبايل ٠١٠١٢٣٤٥٦٧٨ وكارت ٤٥٣٢-٠١٥١-١٢٨٣-٠٣٦٦"
+	asciiNote := "NID 30105150101234 phone +20 10-1234-5678 card 4532-0151-1283-0366"
+	maskedArabic, cntAr := m.MaskString(arabicNote)
+	maskedASCII, cntEn := m.MaskString(asciiNote)
+	if cntAr != 3 || cntEn != 3 {
+		t.Fatalf("expected 3 masked tokens in both Arabic (%d) and ASCII (%d) notes: ar=%q en=%q", cntAr, cntEn, maskedArabic, maskedASCII)
+	}
+	if !strings.Contains(maskedArabic, "الرقم القومي NID_") || !strings.Contains(maskedArabic, "وموبايل PHONE_") || !strings.Contains(maskedArabic, "وكارت CARD_") {
+		t.Errorf("Arabic prose or surgical masking damaged: %q", maskedArabic)
+	}
+	// Extract the exact NID, PHONE, and CARD tokens from ASCII output and verify they match Arabic output identically!
+	for _, field := range strings.Fields(maskedASCII) {
+		if strings.HasPrefix(field, "NID_") || strings.HasPrefix(field, "PHONE_") || strings.HasPrefix(field, "CARD_") {
+			if !strings.Contains(maskedArabic, field) {
+				t.Errorf("Eastern Arabic vs ASCII JOIN broken! missing %q in %q", field, maskedArabic)
+			}
+		}
+	}
+	if leaks := eng.Scan(maskedArabic); len(leaks) != 0 {
+		t.Errorf("expected 0 leaks after masking Arabic-Indic text, got %+v", leaks)
+	}
 }

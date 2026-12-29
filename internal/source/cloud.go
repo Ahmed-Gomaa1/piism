@@ -1,6 +1,7 @@
 package source
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -12,8 +13,12 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
+
+const rangeChunkSize = 64 * 1024
 
 // IsRemoteURI returns true if target points to a cloud object or HTTP(S) URL.
 func IsRemoteURI(target string) bool {
@@ -25,49 +30,234 @@ func IsRemoteURI(target string) bool {
 		strings.HasPrefix(low, "https://")
 }
 
+// RemoteLogicalPath extracts the logical object path from a remote URI for format detection.
+func RemoteLogicalPath(rawURI string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURI))
+	if err != nil {
+		return rawURI
+	}
+	return strings.TrimPrefix(u.Path, "/")
+}
+
 // OpenRemote streams an object from S3 (SigV4), Google Cloud Storage (gs://),
 // Azure Blob Storage (az://), or direct HTTP(S) presigned URLs without heavy cloud SDKs.
 // Returns the open body stream and the logical filename (used for format auto-detection).
 func OpenRemote(ctx context.Context, rawURI string) (io.ReadCloser, string, error) {
+	client := &http.Client{Timeout: 60 * time.Second}
+	req, logicalName, err := buildRemoteRequest(ctx, http.MethodGet, rawURI)
+	if err != nil {
+		return nil, "", err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, "", fmt.Errorf("fetching %s: %w", rawURI, err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_ = resp.Body.Close()
+		return nil, "", remoteHTTPError(rawURI, resp.StatusCode)
+	}
+	return resp.Body, logicalName, nil
+}
+
+// RemoteRangeReader implements io.ReaderAt over HTTP Range requests (RFC 9110) for cloud
+// Parquet files (s3://, gs://, az://, http(s)://), fetching only the Parquet footer and
+// needed row-group byte ranges instead of downloading the entire object into RAM.
+type RemoteRangeReader struct {
+	ctx           context.Context
+	client        *http.Client
+	rawURI        string
+	size          int64
+	mu            sync.Mutex
+	cacheStart    int64
+	cacheData     []byte
+	fallback      *bytes.Reader
+	bytesFetched  atomic.Int64
+	rangeRequests atomic.Int64
+}
+
+// BytesFetched returns the cumulative bytes downloaded over HTTP so callers/tests can verify partial fetches.
+func (r *RemoteRangeReader) BytesFetched() int64 { return r.bytesFetched.Load() }
+
+// RangeRequests returns the number of HTTP Range GET requests issued.
+func (r *RemoteRangeReader) RangeRequests() int64 { return r.rangeRequests.Load() }
+
+// OpenRemoteReaderAt prepares a random-access io.ReaderAt for remote Parquet files using
+// HTTP HEAD + GET Range requests. If HEAD is unsupported, falls back transparently to GET buffering.
+func OpenRemoteReaderAt(ctx context.Context, rawURI string) (*RemoteRangeReader, int64, string, error) {
+	client := &http.Client{Timeout: 60 * time.Second}
+	headReq, logicalName, err := buildRemoteRequest(ctx, http.MethodHead, rawURI)
+	if err != nil {
+		return nil, 0, "", err
+	}
+	resp, err := client.Do(headReq)
+	if err == nil {
+		_ = resp.Body.Close()
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 && resp.ContentLength > 0 {
+			return &RemoteRangeReader{
+				ctx:    ctx,
+				client: client,
+				rawURI: rawURI,
+				size:   resp.ContentLength,
+			}, resp.ContentLength, logicalName, nil
+		}
+		if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusNotFound {
+			return nil, 0, "", remoteHTTPError(rawURI, resp.StatusCode)
+		}
+	}
+
+	// Fallback for servers that reject HEAD or omit Content-Length.
+	rc, name, openErr := OpenRemote(ctx, rawURI)
+	if openErr != nil {
+		return nil, 0, "", openErr
+	}
+	defer rc.Close()
+	data, readErr := io.ReadAll(rc)
+	if readErr != nil {
+		return nil, 0, "", fmt.Errorf("reading %s: %w", rawURI, readErr)
+	}
+	rr := &RemoteRangeReader{
+		ctx:      ctx,
+		client:   client,
+		rawURI:   rawURI,
+		size:     int64(len(data)),
+		fallback: bytes.NewReader(data),
+	}
+	rr.bytesFetched.Store(int64(len(data)))
+	return rr, int64(len(data)), name, nil
+}
+
+// ReadAt satisfies io.ReaderAt using bounded HTTP Range fetches with a 64KB chunk cache.
+func (r *RemoteRangeReader) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 {
+		return 0, fmt.Errorf("negative offset %d", off)
+	}
+	if off >= r.size {
+		return 0, io.EOF
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.fallback != nil {
+		return r.fallback.ReadAt(p, off)
+	}
+
+	want := int64(len(p))
+	eofAfter := false
+	if off+want > r.size {
+		want = r.size - off
+		eofAfter = true
+	}
+
+	// Serve directly from cached chunk when covered.
+	cacheEnd := r.cacheStart + int64(len(r.cacheData))
+	if len(r.cacheData) > 0 && off >= r.cacheStart && off+want <= cacheEnd {
+		n := copy(p[:want], r.cacheData[off-r.cacheStart:off-r.cacheStart+want])
+		if eofAfter {
+			return n, io.EOF
+		}
+		return n, nil
+	}
+
+	// Compute a smart range window: at least 64KB, and for tail footer reads fetch the trailing 64KB
+	// so Parquet magic + footer metadata complete in a single round-trip.
+	fetchStart := off
+	fetchLen := want
+	if fetchLen < rangeChunkSize {
+		fetchLen = rangeChunkSize
+	}
+	if r.size-off <= rangeChunkSize && r.size > rangeChunkSize {
+		fetchStart = r.size - rangeChunkSize
+		if fetchStart > off {
+			fetchStart = off
+		}
+	}
+	fetchEnd := fetchStart + fetchLen - 1
+	if fetchEnd >= r.size {
+		fetchEnd = r.size - 1
+	}
+
+	req, _, err := buildRemoteRequest(r.ctx, http.MethodGet, r.rawURI)
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", fetchStart, fetchEnd))
+
+	resp, err := r.client.Do(req)
+	if err != nil {
+		return 0, fmt.Errorf("range fetch %s [%d-%d]: %w", r.rawURI, fetchStart, fetchEnd, err)
+	}
+	defer resp.Body.Close()
+
+	body, readErr := io.ReadAll(resp.Body)
+	if readErr != nil {
+		return 0, fmt.Errorf("reading range body %s: %w", r.rawURI, readErr)
+	}
+	r.bytesFetched.Add(int64(len(body)))
+
+	switch resp.StatusCode {
+	case http.StatusPartialContent:
+		r.rangeRequests.Add(1)
+		r.cacheStart = fetchStart
+		r.cacheData = body
+		rel := off - fetchStart
+		if rel < 0 || rel >= int64(len(body)) {
+			return 0, io.ErrUnexpectedEOF
+		}
+		n := copy(p[:want], body[rel:])
+		if eofAfter || int64(n) < int64(len(p)) {
+			return n, io.EOF
+		}
+		return n, nil
+	case http.StatusOK:
+		// Server ignored Range header and sent the full object; cache it once to avoid repeat downloads.
+		r.fallback = bytes.NewReader(body)
+		return r.fallback.ReadAt(p, off)
+	default:
+		return 0, remoteHTTPError(r.rawURI, resp.StatusCode)
+	}
+}
+
+func buildRemoteRequest(ctx context.Context, method string, rawURI string) (*http.Request, string, error) {
 	u, err := url.Parse(strings.TrimSpace(rawURI))
 	if err != nil {
 		return nil, "", fmt.Errorf("invalid remote URI %q: %w", rawURI, err)
 	}
 
-	client := &http.Client{Timeout: 60 * time.Second}
 	switch strings.ToLower(u.Scheme) {
 	case "s3":
-		return openS3(ctx, client, u)
+		return buildS3Request(ctx, method, u)
 	case "gs":
-		return openGCS(ctx, client, u)
+		return buildGCSRequest(ctx, method, u)
 	case "az":
-		return openAzureBlob(ctx, client, u)
+		return buildAzureRequest(ctx, method, u)
 	case "http", "https":
-		return openHTTP(ctx, client, rawURI, u.Path)
+		req, err := http.NewRequestWithContext(ctx, method, rawURI, nil)
+		if err != nil {
+			return nil, "", err
+		}
+		req.Header.Set("User-Agent", "piism/0.7.0")
+		return req, u.Path, nil
 	default:
 		return nil, "", fmt.Errorf("unsupported remote scheme %q", u.Scheme)
 	}
 }
 
-func openHTTP(ctx context.Context, client *http.Client, rawURL string, logicalPath string) (io.ReadCloser, string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return nil, "", err
+func remoteHTTPError(rawURI string, code int) error {
+	low := strings.ToLower(rawURI)
+	switch {
+	case strings.HasPrefix(low, "s3://"):
+		return fmt.Errorf("S3 HTTP %d for %s (check AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_REGION)", code, rawURI)
+	case strings.HasPrefix(low, "gs://"):
+		return fmt.Errorf("GCS HTTP %d for %s (set GOOGLE_OAUTH_ACCESS_TOKEN for private buckets)", code, rawURI)
+	case strings.HasPrefix(low, "az://"):
+		return fmt.Errorf("Azure Blob HTTP %d for %s (set AZURE_STORAGE_SAS_TOKEN for private containers)", code, rawURI)
+	default:
+		return fmt.Errorf("HTTP %d fetching %s", code, rawURI)
 	}
-	req.Header.Set("User-Agent", "piism/0.5.0")
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, "", fmt.Errorf("fetching %s: %w", rawURL, err)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		_ = resp.Body.Close()
-		return nil, "", fmt.Errorf("HTTP %d fetching %s", resp.StatusCode, rawURL)
-	}
-	return resp.Body, logicalPath, nil
 }
 
-// openS3 streams s3://bucket/key using pure-Go AWS Signature Version 4 (works with AWS S3, Cloudflare R2, MinIO).
-func openS3(ctx context.Context, client *http.Client, u *url.URL) (io.ReadCloser, string, error) {
+func buildS3Request(ctx context.Context, method string, u *url.URL) (*http.Request, string, error) {
 	bucket := u.Host
 	key := strings.TrimPrefix(u.Path, "/")
 	if bucket == "" || key == "" {
@@ -90,10 +280,11 @@ func openS3(ctx context.Context, client *http.Client, u *url.URL) (io.ReadCloser
 		targetURL = fmt.Sprintf("https://%s.s3.%s.amazonaws.com/%s", bucket, region, escapeS3Path(key))
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	req, err := http.NewRequestWithContext(ctx, method, targetURL, nil)
 	if err != nil {
 		return nil, "", err
 	}
+	req.Header.Set("User-Agent", "piism/0.7.0")
 
 	accessKey := os.Getenv("AWS_ACCESS_KEY_ID")
 	secretKey := os.Getenv("AWS_SECRET_ACCESS_KEY")
@@ -101,27 +292,22 @@ func openS3(ctx context.Context, client *http.Client, u *url.URL) (io.ReadCloser
 	if accessKey != "" && secretKey != "" {
 		SignAWSSigV4(req, accessKey, secretKey, sessionToken, region, "s3", time.Now().UTC())
 	}
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, "", fmt.Errorf("fetching %s: %w", u.String(), err)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		_ = resp.Body.Close()
-		return nil, "", fmt.Errorf("S3 HTTP %d for %s (check AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_REGION)", resp.StatusCode, u.String())
-	}
-	return resp.Body, key, nil
+	return req, key, nil
 }
 
-// SignAWSSigV4 signs an HTTP GET request with AWS Signature Version 4 (pure Go stdlib).
+// SignAWSSigV4 signs an HTTP request with an empty body using AWS Signature Version 4 (pure Go stdlib).
 func SignAWSSigV4(req *http.Request, accessKey, secretKey, sessionToken, region, service string, now time.Time) {
+	SignAWSSigV4WithPayloadHash(req, sha256Hex(""), accessKey, secretKey, sessionToken, region, service, now)
+}
+
+// SignAWSSigV4WithPayloadHash signs an HTTP request with a caller-provided SHA-256 hex payload hash.
+func SignAWSSigV4WithPayloadHash(req *http.Request, payloadHash, accessKey, secretKey, sessionToken, region, service string, now time.Time) {
 	amzDate := now.UTC().Format("20060102T150405Z")
 	dateStamp := now.UTC().Format("20060102")
-	emptyHash := sha256Hex("")
 
 	req.Header.Set("Host", req.URL.Host)
 	req.Header.Set("X-Amz-Date", amzDate)
-	req.Header.Set("X-Amz-Content-Sha256", emptyHash)
+	req.Header.Set("X-Amz-Content-Sha256", payloadHash)
 	if sessionToken != "" {
 		req.Header.Set("X-Amz-Security-Token", sessionToken)
 	}
@@ -157,7 +343,7 @@ func SignAWSSigV4(req *http.Request, accessKey, secretKey, sessionToken, region,
 		canonQuery,
 		canonHeaders.String(),
 		signedHeaders,
-		emptyHash,
+		payloadHash,
 	}, "\n")
 
 	credentialScope := fmt.Sprintf("%s/%s/%s/aws4_request", dateStamp, region, service)
@@ -198,8 +384,7 @@ func hmacSHA256(key []byte, data string) []byte {
 	return mac.Sum(nil)
 }
 
-// openGCS streams gs://bucket/object via Google Cloud Storage JSON API (supports GOOGLE_OAUTH_ACCESS_TOKEN).
-func openGCS(ctx context.Context, client *http.Client, u *url.URL) (io.ReadCloser, string, error) {
+func buildGCSRequest(ctx context.Context, method string, u *url.URL) (*http.Request, string, error) {
 	bucket := u.Host
 	obj := strings.TrimPrefix(u.Path, "/")
 	if bucket == "" || obj == "" {
@@ -212,27 +397,18 @@ func openGCS(ctx context.Context, client *http.Client, u *url.URL) (io.ReadClose
 	}
 	targetURL := fmt.Sprintf("%s/storage/v1/b/%s/o/%s?alt=media", base, url.PathEscape(bucket), url.PathEscape(obj))
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	req, err := http.NewRequestWithContext(ctx, method, targetURL, nil)
 	if err != nil {
 		return nil, "", err
 	}
+	req.Header.Set("User-Agent", "piism/0.7.0")
 	if tok := strings.TrimSpace(os.Getenv("GOOGLE_OAUTH_ACCESS_TOKEN")); tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, "", fmt.Errorf("fetching %s: %w", u.String(), err)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		_ = resp.Body.Close()
-		return nil, "", fmt.Errorf("GCS HTTP %d for %s (set GOOGLE_OAUTH_ACCESS_TOKEN for private buckets)", resp.StatusCode, u.String())
-	}
-	return resp.Body, obj, nil
+	return req, obj, nil
 }
 
-// openAzureBlob streams az://account/container/blob via Azure Blob REST API (supports AZURE_STORAGE_SAS_TOKEN).
-func openAzureBlob(ctx context.Context, client *http.Client, u *url.URL) (io.ReadCloser, string, error) {
+func buildAzureRequest(ctx context.Context, method string, u *url.URL) (*http.Request, string, error) {
 	account := u.Host
 	trimmedPath := strings.TrimPrefix(u.Path, "/")
 	slash := strings.Index(trimmedPath, "/")
@@ -251,17 +427,10 @@ func openAzureBlob(ctx context.Context, client *http.Client, u *url.URL) (io.Rea
 		targetURL += "?" + sas
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	req, err := http.NewRequestWithContext(ctx, method, targetURL, nil)
 	if err != nil {
 		return nil, "", err
 	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, "", fmt.Errorf("fetching %s: %w", u.String(), err)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		_ = resp.Body.Close()
-		return nil, "", fmt.Errorf("Azure Blob HTTP %d for %s (set AZURE_STORAGE_SAS_TOKEN for private containers)", resp.StatusCode, u.String())
-	}
-	return resp.Body, blob, nil
+	req.Header.Set("User-Agent", "piism/0.7.0")
+	return req, blob, nil
 }

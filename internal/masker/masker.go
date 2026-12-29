@@ -83,11 +83,12 @@ func (m *Masker) MaskField(column string, text string) (string, int) {
 		case ModeRedact:
 			return "[REDACTED_FIELD]", 1
 		case ModePartial:
-			n := len(text)
+			runes := []rune(text)
+			n := len(runes)
 			if n <= 4 {
 				return strings.Repeat("*", n), 1
 			}
-			return text[:2] + "****" + text[n-2:], 1
+			return string(runes[:2]) + "****" + string(runes[n-2:]), 1
 		case ModeHMAC:
 			// Use a column-independent "FORCE" domain and collapsed lowercase whitespace so
 			// equivalent values across differently named columns (e.g. users.customer_name vs
@@ -138,11 +139,12 @@ func (m *Masker) transform(f detector.Finding) string {
 	case ModeRedact:
 		return fmt.Sprintf("[REDACTED_%s]", strings.ToUpper(strings.ReplaceAll(f.RuleName, "-", "_")))
 	case ModePartial:
-		n := len(f.Value)
+		runes := []rune(f.Value)
+		n := len(runes)
 		if n <= 6 {
 			return strings.Repeat("*", n)
 		}
-		return f.Value[:3] + "****" + f.Value[n-3:]
+		return string(runes[:3]) + "****" + string(runes[n-3:])
 	case ModeHMAC:
 		norm := normalizeForJoin(f.RuleID, f.Value)
 		digest := m.hmacHex(f.RuleID, norm)
@@ -158,10 +160,10 @@ func (m *Masker) transform(f detector.Finding) string {
 }
 
 // normalizeForJoin canonicalizes values before hashing so minor formatting differences
-// (e.g., uppercase emails, spaced IBANs/cards, or local vs E.164 Egyptian phone numbers)
+// (e.g., uppercase emails, spaced IBANs/cards, Eastern Arabic digits ٠-٩, or local vs E.164 Egyptian phone numbers)
 // still hash to the EXACT same token for JOINs.
 func normalizeForJoin(ruleID string, val string) string {
-	trimmed := strings.TrimSpace(val)
+	trimmed := detector.NormalizeArabicDigits(strings.TrimSpace(val))
 	switch ruleID {
 	case "PII003": // Email: case-insensitive
 		return strings.ToLower(trimmed)

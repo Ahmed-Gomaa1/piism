@@ -18,11 +18,14 @@ jobs:
       - name: Vet code
         run: go vet ./...
 
-      - name: Run tests with race detector
+      - name: Run unit & torture tests with race detector
         run: go test -race -v ./...
 
+      - name: Verify preCheck fast-path with Go fuzzing
+        run: go test -fuzz=FuzzPreCheckLossless -fuzztime=5s ./internal/detector
+
       - name: Run 100K-row streaming benchmark
-        run: go test -bench=BenchmarkScan100KRows -benchmem ./internal/engine
+        run: go test -run=^$ -bench=BenchmarkScan100KRows -benchmem ./internal/engine
 
       - name: Cross-compile static binaries (Linux, macOS, Windows)
         run: |
@@ -30,3 +33,50 @@ jobs:
           CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/piism-darwin-arm64 ./cmd/piism
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/piism-windows-amd64.exe ./cmd/piism
           ls -lh dist/
+
+  integration-postgres-minio:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: piism_user
+          POSTGRES_PASSWORD: piism_ci_password
+          POSTGRES_DB: bank_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U piism_user -d bank_ci"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+
+      - name: Start MinIO (S3-compatible) container
+        run: |
+          docker run -d --name minio-ci -p 9000:9000 \
+            -e MINIO_ROOT_USER=piismminio \
+            -e MINIO_ROOT_PASSWORD=piismminiopassword \
+            minio/minio server /data
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:9000/minio/health/live; then
+              echo "MinIO ready"
+              break
+            fi
+            sleep 1
+          done
+
+      - name: Run live PostgreSQL 16 & MinIO S3 Parquet Range integration tests
+        env:
+          PIISM_TEST_POSTGRES_URI: postgres://piism_user:piism_ci_password@127.0.0.1:5432/bank_ci?sslmode=disable
+          PIISM_TEST_S3_URI: s3://piism-ci/exports/bank_customers.parquet
+          AWS_ENDPOINT_URL: http://127.0.0.1:9000
+          AWS_ACCESS_KEY_ID: piismminio
+          AWS_SECRET_ACCESS_KEY: piismminiopassword
+          AWS_REGION: us-east-1
+        run: go test -v -run TestIntegration ./internal/source

@@ -316,6 +316,59 @@ func (e *Engine) Rules() []Rule {
 	return out
 }
 
+// hasArabicIndicDigits performs a zero-allocation UTF-8 byte check for Eastern Arabic (٠-٩, U+0660..U+0669)
+// or Extended Arabic-Indic (۰-۹, U+06F0..U+06F9) digits.
+func hasArabicIndicDigits(s string) bool {
+	for i := 0; i+1 < len(s); i++ {
+		b0 := s[i]
+		if b0 == 0xD9 && s[i+1] >= 0xA0 && s[i+1] <= 0xA9 {
+			return true
+		}
+		if b0 == 0xDB && s[i+1] >= 0xB0 && s[i+1] <= 0xB9 {
+			return true
+		}
+	}
+	return false
+}
+
+// NormalizeArabicDigits converts Eastern Arabic (٠-٩) and Extended Arabic-Indic (۰-۹)
+// digits into ASCII '0'-'9', leaving all other UTF-8 characters intact.
+func NormalizeArabicDigits(s string) string {
+	if !hasArabicIndicDigits(s) {
+		return s
+	}
+	norm, _ := normalizeArabicDigitsWithMap(s)
+	return norm
+}
+
+func normalizeArabicDigitsWithMap(s string) (string, []int) {
+	var b strings.Builder
+	b.Grow(len(s))
+	offsets := make([]int, 0, len(s)+1)
+	for i := 0; i < len(s); {
+		if i+1 < len(s) {
+			b0, b1 := s[i], s[i+1]
+			if b0 == 0xD9 && b1 >= 0xA0 && b1 <= 0xA9 {
+				offsets = append(offsets, i)
+				b.WriteByte('0' + (b1 - 0xA0))
+				i += 2
+				continue
+			}
+			if b0 == 0xDB && b1 >= 0xB0 && b1 <= 0xB9 {
+				offsets = append(offsets, i)
+				b.WriteByte('0' + (b1 - 0xB0))
+				i += 2
+				continue
+			}
+		}
+		offsets = append(offsets, i)
+		b.WriteByte(s[i])
+		i++
+	}
+	offsets = append(offsets, len(s))
+	return b.String(), offsets
+}
+
 // Scan inspects a single text chunk (cell, JSON string, or log line) and returns
 // non-overlapping, verified Findings sorted by Start offset.
 func (e *Engine) Scan(text string) []Finding {
@@ -327,9 +380,15 @@ func (e *Engine) scan(text string, usePreCheck bool) []Finding {
 		return nil
 	}
 
+	scanText := text
+	var origOffsets []int
+	if hasArabicIndicDigits(text) {
+		scanText, origOffsets = normalizeArabicDigitsWithMap(text)
+	}
+
 	var st textStats
 	if usePreCheck {
-		st = analyzeText(text)
+		st = analyzeText(scanText)
 	}
 
 	type candidate struct {
@@ -341,24 +400,31 @@ func (e *Engine) scan(text string, usePreCheck bool) []Finding {
 
 	for i := range e.rules {
 		rule := &e.rules[i]
-		if usePreCheck && rule.preCheck != nil && !rule.preCheck(text, &st) {
+		if usePreCheck && rule.preCheck != nil && !rule.preCheck(scanText, &st) {
 			continue
 		}
-		matches := rule.Pattern.FindAllStringIndex(text, -1)
+		matches := rule.Pattern.FindAllStringIndex(scanText, -1)
 		for _, loc := range matches {
 			start, end := loc[0], loc[1]
-			raw := text[start:end]
-			if rule.Validate != nil && !rule.Validate(raw) {
+			normVal := scanText[start:end]
+			if rule.Validate != nil && !rule.Validate(normVal) {
 				continue
+			}
+			origStart, origEnd := start, end
+			rawVal := normVal
+			if origOffsets != nil {
+				origStart = origOffsets[start]
+				origEnd = origOffsets[end]
+				rawVal = text[origStart:origEnd]
 			}
 			candidates = append(candidates, candidate{
 				finding: Finding{
 					RuleID:     rule.ID,
 					RuleName:   rule.Name,
 					Category:   rule.Category,
-					Value:      raw,
-					Start:      start,
-					End:        end,
+					Value:      rawVal,
+					Start:      origStart,
+					End:        origEnd,
 					Confidence: rule.Confidence,
 				},
 				priority: rule.Priority,

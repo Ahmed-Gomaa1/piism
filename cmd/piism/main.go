@@ -20,7 +20,7 @@ import (
 	"github.com/Ahmed-Gomaa1/piism/internal/report"
 )
 
-const version = "0.6.0"
+const version = "0.7.0"
 
 func main() {
 	if len(os.Args) < 2 {

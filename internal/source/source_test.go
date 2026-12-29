@@ -1,14 +1,20 @@
 package source
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/Ahmed-Gomaa1/piism/internal/reader"
+	"github.com/parquet-go/parquet-go"
 )
 
 func TestRemoteS3SigV4GCSAzureAndErrors(t *testing.T) {
@@ -236,4 +242,81 @@ func writePGMsg(c net.Conn, typ byte, payload []byte) {
 	buf = binary.BigEndian.AppendUint32(buf, uint32(len(payload)+4))
 	buf = append(buf, payload...)
 	_, _ = c.Write(buf)
+}
+
+// TestRemoteParquetHTTPRangeReaderPartialFetch proves that sampling a multi-row-group Parquet file
+// over S3/HTTP uses HTTP 206 Partial Content Range reads and downloads only a fraction of the file.
+func TestRemoteParquetHTTPRangeReaderPartialFetch(t *testing.T) {
+	type pqRow struct {
+		ID   int64  `parquet:"id"`
+		Note string `parquet:"note"`
+	}
+
+	var pqBuf bytes.Buffer
+	w := parquet.NewGenericWriter[pqRow](&pqBuf, parquet.MaxRowsPerRowGroup(500))
+	batch := make([]pqRow, 500)
+	for rg := 0; rg < 20; rg++ {
+		for i := range batch {
+			id := int64(rg*500 + i)
+			batch[i] = pqRow{
+				ID:   id,
+				Note: fmt.Sprintf("ROW-%06d unique-payload-%012x-padding-to-prevent-tiny-compression-ahmed.%d@nbk.com", id, id*2654435761, id),
+			}
+		}
+		if _, err := w.Write(batch); err != nil {
+			t.Fatalf("write parquet batch failed: %v", err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("close parquet failed: %v", err)
+	}
+	rawParquet := pqBuf.Bytes()
+	if len(rawParquet) < 256*1024 {
+		t.Fatalf("expected multi-row-group test parquet > 256KB, got %d bytes", len(rawParquet))
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "big.parquet", time.Unix(0, 0), bytes.NewReader(rawParquet))
+	}))
+	defer srv.Close()
+
+	t.Setenv("AWS_ENDPOINT_URL", srv.URL)
+	t.Setenv("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7TESTKEY")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYTESTSECRET")
+	t.Setenv("AWS_REGION", "eu-central-1")
+
+	ra, size, logicalName, err := OpenRemoteReaderAt(context.Background(), "s3://lake/exports/big.parquet")
+	if err != nil {
+		t.Fatalf("OpenRemoteReaderAt failed: %v", err)
+	}
+	if size != int64(len(rawParquet)) || logicalName != "exports/big.parquet" {
+		t.Fatalf("unexpected size=%d name=%q", size, logicalName)
+	}
+
+	ps, err := reader.OpenParquetReaderAt(ra, size)
+	if err != nil {
+		t.Fatalf("OpenParquetReaderAt failed: %v", err)
+	}
+	defer ps.Close()
+
+	// Sample only the first 5 rows (1st row group only!)
+	for i := 0; i < 5; i++ {
+		rec, err := ps.Next()
+		if err != nil {
+			t.Fatalf("Next row %d failed: %v", i, err)
+		}
+		if len(rec.Fields) != 2 {
+			t.Fatalf("expected 2 fields, got %d", len(rec.Fields))
+		}
+	}
+
+	if ra.RangeRequests() == 0 {
+		t.Errorf("expected HTTP 206 Range requests, got 0")
+	}
+	if ra.BytesFetched() >= size/2 {
+		t.Errorf("expected partial Range fetch (<50%% of %d bytes), fetched %d bytes across %d requests",
+			size, ra.BytesFetched(), ra.RangeRequests())
+	}
+	t.Logf("Remote S3 Parquet Range proof: total=%d bytes, fetched=%d bytes (%.1f%%) in %d HTTP 206 requests",
+		size, ra.BytesFetched(), float64(ra.BytesFetched())/float64(size)*100, ra.RangeRequests())
 }

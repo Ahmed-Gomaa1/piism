@@ -63,12 +63,14 @@ type fileResult struct {
 }
 
 // SafePreview masks the middle of a sensitive value so raw secrets never leak into CI logs.
+// Uses runes so multi-byte UTF-8 values (e.g., Eastern Arabic numerals ٠-٩) are never sliced mid-character.
 func SafePreview(val string) string {
-	n := len(val)
+	runes := []rune(val)
+	n := len(runes)
 	if n <= 6 {
 		return strings.Repeat("*", n)
 	}
-	return val[:3] + "****" + val[n-3:]
+	return string(runes[:3]) + "****" + string(runes[n-3:])
 }
 
 // CollectFiles expands local file and directory paths into a deterministic sorted list of scannable files.
@@ -160,8 +162,36 @@ func ScanTargets(ctx context.Context, targets []string, eng *detector.Engine, op
 }
 
 // ScanRemoteURI streams a cloud object (s3://, gs://, az://, http(s)://) and scans it directly.
+// Uncompressed Parquet objects are read via HTTP Range requests (footer + needed row groups)
+// instead of downloading the entire object into memory.
 func ScanRemoteURI(ctx context.Context, uri string, eng *detector.Engine, opts Options) (Report, error) {
 	start := time.Now()
+	hintPath := source.RemoteLogicalPath(uri)
+
+	if !strings.HasSuffix(strings.ToLower(hintPath), ".gz") && reader.DetectFormat(opts.Format, hintPath) == "parquet" {
+		ra, size, _, err := source.OpenRemoteReaderAt(ctx, uri)
+		if err != nil {
+			return Report{Matches: []Match{}}, err
+		}
+		ps, pErr := reader.OpenParquetReaderAt(ra, size)
+		if pErr != nil {
+			return Report{Matches: []Match{}}, pErr
+		}
+		defer ps.Close()
+		rows, matches, scanErr := scanRecordStream(ps, uri, eng, opts)
+		if scanErr != nil {
+			return Report{Matches: []Match{}}, scanErr
+		}
+		rep := Report{
+			FilesScanned: 1,
+			RowsScanned:  rows,
+			WorkersUsed:  1,
+			Matches:      matches,
+		}
+		finalizeReport(&rep, start)
+		return rep, nil
+	}
+
 	rc, logicalName, err := source.OpenRemote(ctx, uri)
 	if err != nil {
 		return Report{Matches: []Match{}}, err
@@ -182,10 +212,9 @@ func ScanRemoteURI(ctx context.Context, uri string, eng *detector.Engine, opts O
 	var rows int
 	var matches []Match
 	if reader.DetectFormat(opts.Format, logicalName) == "parquet" {
-		// Parquet requires random access to read the file footer, so buffer remote Parquet bytes.
 		data, readErr := io.ReadAll(r)
 		if readErr != nil {
-			return Report{Matches: []Match{}}, fmt.Errorf("downloading remote parquet %s: %w", uri, readErr)
+			return Report{Matches: []Match{}}, fmt.Errorf("downloading remote gzipped parquet %s: %w", uri, readErr)
 		}
 		ps, pErr := reader.OpenParquetReaderAt(bytes.NewReader(data), int64(len(data)))
 		if pErr != nil {
