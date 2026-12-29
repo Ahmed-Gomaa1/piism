@@ -249,7 +249,7 @@ func buildRemoteRequest(ctx context.Context, method string, rawURI string) (*htt
 		if err != nil {
 			return nil, "", err
 		}
-		req.Header.Set("User-Agent", "piism/0.7.0")
+		req.Header.Set("User-Agent", "piism/0.7.1")
 		return req, u.Path, nil
 	default:
 		return nil, "", fmt.Errorf("unsupported remote scheme %q", u.Scheme)
@@ -297,7 +297,7 @@ func buildS3Request(ctx context.Context, method string, u *url.URL) (*http.Reque
 	if err != nil {
 		return nil, "", err
 	}
-	req.Header.Set("User-Agent", "piism/0.7.0")
+	req.Header.Set("User-Agent", "piism/0.7.1")
 
 	accessKey := os.Getenv("AWS_ACCESS_KEY_ID")
 	secretKey := os.Getenv("AWS_SECRET_ACCESS_KEY")
@@ -414,7 +414,7 @@ func buildGCSRequest(ctx context.Context, method string, u *url.URL) (*http.Requ
 	if err != nil {
 		return nil, "", err
 	}
-	req.Header.Set("User-Agent", "piism/0.7.0")
+	req.Header.Set("User-Agent", "piism/0.7.1")
 	if tok := strings.TrimSpace(os.Getenv("GOOGLE_OAUTH_ACCESS_TOKEN")); tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
@@ -444,6 +444,6 @@ func buildAzureRequest(ctx context.Context, method string, u *url.URL) (*http.Re
 	if err != nil {
 		return nil, "", err
 	}
-	req.Header.Set("User-Agent", "piism/0.7.0")
+	req.Header.Set("User-Agent", "piism/0.7.1")
 	return req, blob, nil
 }
