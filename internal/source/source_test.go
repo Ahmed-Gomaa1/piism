@@ -320,3 +320,56 @@ func TestRemoteParquetHTTPRangeReaderPartialFetch(t *testing.T) {
 	t.Logf("Remote S3 Parquet Range proof: total=%d bytes, fetched=%d bytes (%.1f%%) in %d HTTP 206 requests",
 		size, ra.BytesFetched(), float64(ra.BytesFetched())/float64(size)*100, ra.RangeRequests())
 }
+
+// TestRemoteParquetETagMismatchFails verifies that if a remote object is overwritten between
+// HEAD and a Range GET (either via HTTP 412 Precondition Failed or a changed ETag header),
+// RemoteRangeReader fails loudly rather than silently reading mixed Parquet bytes.
+func TestRemoteParquetETagMismatchFails(t *testing.T) {
+	// Case 1: Server enforces If-Match and returns 412 Precondition Failed.
+	var seenIfMatch string
+	srv412 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			w.Header().Set("ETag", `"v1-etag"`)
+			w.Header().Set("Content-Length", "1024")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		seenIfMatch = r.Header.Get("If-Match")
+		w.WriteHeader(http.StatusPreconditionFailed)
+	}))
+	defer srv412.Close()
+
+	ra1, _, _, err := OpenRemoteReaderAt(context.Background(), srv412.URL+"/mutated.parquet")
+	if err != nil {
+		t.Fatalf("OpenRemoteReaderAt failed: %v", err)
+	}
+	buf := make([]byte, 16)
+	if _, err := ra1.ReadAt(buf, 0); err == nil || !strings.Contains(err.Error(), "ETag mismatch") {
+		t.Errorf("expected HTTP 412 ETag mismatch error, got %v", err)
+	}
+	if seenIfMatch != `"v1-etag"` {
+		t.Errorf("expected If-Match header \"v1-etag\", got %q", seenIfMatch)
+	}
+
+	// Case 2: Server ignores If-Match and returns 206 with a new ETag header.
+	srvChanged := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			w.Header().Set("ETag", `"v1-etag"`)
+			w.Header().Set("Content-Length", "1024")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.Header().Set("ETag", `"v2-etag"`)
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(make([]byte, 64))
+	}))
+	defer srvChanged.Close()
+
+	ra2, _, _, err := OpenRemoteReaderAt(context.Background(), srvChanged.URL+"/mutated2.parquet")
+	if err != nil {
+		t.Fatalf("OpenRemoteReaderAt failed: %v", err)
+	}
+	if _, err := ra2.ReadAt(buf, 0); err == nil || !strings.Contains(err.Error(), "changed during scan") {
+		t.Errorf("expected ETag changed-during-scan error, got %v", err)
+	}
+}

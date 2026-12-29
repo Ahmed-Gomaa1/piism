@@ -38,7 +38,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16-alpine
+        image: postgres:16.6-alpine
         env:
           POSTGRES_USER: piism_user
           POSTGRES_PASSWORD: piism_ci_password
@@ -57,18 +57,18 @@ jobs:
         with:
           go-version: "1.26"
 
-      - name: Start RustFS (S3), fake-gcs-server (GCS), and Azurite (Azure Blob) emulators
+      - name: Start pinned RustFS (S3), fake-gcs-server (GCS), and Azurite (Azure Blob) emulators
         run: |
           docker run -d --name rustfs-ci -p 9000:9000 \
             -e RUSTFS_ACCESS_KEY=rustfsadmin \
             -e RUSTFS_SECRET_KEY=rustfssecret \
-            rustfs/rustfs:latest
+            rustfs/rustfs:1.0.3
 
           docker run -d --name gcs-ci -p 4443:4443 \
-            fsouza/fake-gcs-server:latest -scheme http -port 4443
+            fsouza/fake-gcs-server:1.52 -scheme http -port 4443
 
           docker run -d --name azurite-ci -p 10000:10000 \
-            mcr.microsoft.com/azure-storage/azurite:latest \
+            mcr.microsoft.com/azure-storage/azurite:3.34.0 \
             azurite-blob --blobHost 0.0.0.0 --blobPort 10000 --loose
 
           for i in $(seq 1 30); do

@@ -67,6 +67,7 @@ type RemoteRangeReader struct {
 	client        *http.Client
 	rawURI        string
 	size          int64
+	etag          string
 	mu            sync.Mutex
 	cacheStart    int64
 	cacheData     []byte
@@ -98,6 +99,7 @@ func OpenRemoteReaderAt(ctx context.Context, rawURI string) (*RemoteRangeReader,
 				client: client,
 				rawURI: rawURI,
 				size:   resp.ContentLength,
+				etag:   strings.TrimSpace(resp.Header.Get("ETag")),
 			}, resp.ContentLength, logicalName, nil
 		}
 		if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusNotFound {
@@ -182,12 +184,23 @@ func (r *RemoteRangeReader) ReadAt(p []byte, off int64) (int, error) {
 		return 0, err
 	}
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", fetchStart, fetchEnd))
+	if r.etag != "" {
+		req.Header.Set("If-Match", r.etag)
+	}
 
 	resp, err := r.client.Do(req)
 	if err != nil {
 		return 0, fmt.Errorf("range fetch %s [%d-%d]: %w", r.rawURI, fetchStart, fetchEnd, err)
 	}
 	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusPreconditionFailed {
+		return 0, fmt.Errorf("remote object %s changed during scan (HTTP 412 ETag mismatch)", r.rawURI)
+	}
+
+	if respETag := strings.TrimSpace(resp.Header.Get("ETag")); r.etag != "" && respETag != "" && respETag != r.etag {
+		return 0, fmt.Errorf("remote object %s changed during scan (ETag %s != %s)", r.rawURI, respETag, r.etag)
+	}
 
 	body, readErr := io.ReadAll(resp.Body)
 	if readErr != nil {

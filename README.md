@@ -59,16 +59,16 @@ piism init
 
 ![piism streaming architecture](docs/assets/architecture.svg)
 
-Median across 3 CLI runs on `Intel Core i7-7820HQ @ 2.90 GHz` (4-column synthetic banking datasets, all 14 rules active):
+Median across 3 CLI runs of `piism v0.7.0` on `Intel Core i7-7820HQ @ 2.90 GHz` (4-column synthetic banking datasets, all 14 rules active):
 
-| CLI Workload | Rows | Input Size | Median Time | Median Throughput | Median OS Peak RAM |
+| CLI Workload (`v0.7.0`) | Rows | Input Size | Median Time | Median Throughput | Median OS Peak RAM |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `piism scan` (CSV) | 100,000 | 6.7 MB | `1.05s` | `95,285 rows/s` | `16.4 MB` |
-| `piism scan` (CSV) | 1,000,000 | 66.7 MB | `9.60s` | `104,185 rows/s` | `33.9 MB` |
-| `piism scan` (Parquet) | 1,000,000 | 64.8 MB | `10.30s` | `97,044 rows/s` | `39.2 MB` |
-| `piism mask --mode hmac` (Parquet) | 1,000,000 | 64.8 MB | `8.69s` | `115,030 rows/s` | `29.1 MB` |
+| `piism scan` (CSV) | 100,000 | 6.7 MB | `0.86s` | `115,768 rows/s` | `16.4 MB` |
+| `piism scan` (CSV) | 1,000,000 | 66.7 MB | `9.23s` | `108,363 rows/s` | `31.6 MB` |
+| `piism scan` (Parquet) | 1,000,000 | 64.8 MB | `10.61s` | `94,227 rows/s` | `39.1 MB` |
+| `piism mask --mode hmac` (Parquet) | 1,000,000 | 64.8 MB | `10.18s` | `98,278 rows/s` | `29.1 MB` |
 
-Full benchmark methodology (`BenchmarkScan100KRows` `B/op`, Parquet 50K row-group size/read trade-off, HTTP 206 Range proof, `FuzzPreCheckLossless`, and the 200-case synthetic banking evaluation + Presidio comparison harness) lives in **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** and **[docs/eval/](docs/eval/)**.
+Full benchmark methodology (`BenchmarkScan100KRows` `B/op`, Parquet 50K row-group size/read trade-off, HTTP Range & `ETag` tests, `FuzzPreCheckLossless`, and the `v0.6.0` vs `v0.7.0` synthetic baseline delta) lives in **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** and **[docs/eval/](docs/eval/)**.
 
 ---
 
@@ -88,11 +88,11 @@ Filter anytime with `--only PII001,PII002`, `--exclude PII014`, or a team `piism
 ## Limitations & Compliance Notes
 
 - **Pseudonymization, not Anonymization:** Keyed `HMAC-SHA256` output remains regulated personal data under **GDPR Art. 4(5)** and **Egypt PDPL (Law 151/2020)** while the secret key exists. Store keys outside masked datasets with strict access control.
-- **No ML / NER for Free-Text Names & Addresses:** Plain Arabic or English customer names and street addresses in unstructured prose are **not** auto-detected (measured as a `10%` recall gap on our 200-case eval set). Use `force_mask_columns` for structured name/address columns or pair with an NER engine for free text.
+- **No ML / NER for Free-Text Names & Addresses:** Plain Arabic or English customer names and street addresses in unstructured prose are **not** auto-detected. Use `force_mask_columns` for structured name/address columns or pair with an NER engine for free text.
 - **Not Format-Preserving (Prefixed String Tokens):** Masked outputs are `36–47` character prefixed strings (`CARD_...`, `NID_...`, `u_...@anon.invalid`), not same-length numeric values. Numeric columns or fixed-width `VARCHAR` validators must be widened to string / `VARCHAR(64)`.
 - **Payment Card BIN Scope (`PII001`):** Validates Luhn + major ISO/IEC 7812 networks + Egypt Meeza (`5078xx`) + Saudi Mada (`9682xx`). Other proprietary domestic BIN ranges require a `custom_rules` entry in `piism.yaml`.
 - **`--sample N` Inspects Head Rows Only:** A clean sample of the first `N` rows does not guarantee rows `N+1..end` are leak-free.
-- **Cloud & Database Scope:** Uncompressed remote Parquet (`s3://`/`gs://`/`az://`) streams via HTTP `206 Range` requests; gzipped remote Parquet (`.parquet.gz`) still buffers in memory. CI verifies live **PostgreSQL 16**, **RustFS (S3)**, **`fake-gcs-server` (GCS)**, and **Azurite (Azure Blob)** emulators (not hosted production cloud accounts).
+- **Cloud & Database Scope:** Uncompressed remote Parquet (`s3://`/`gs://`/`az://`) streams via HTTP `206 Range` requests with `If-Match`/`ETag` overwrite protection (avoiding full downloads during `--sample`, while full scans still read most/all row-group data); gzipped remote Parquet (`.parquet.gz`) buffers in memory. CI runs pinned emulator containers (`postgres:16.6-alpine`, `rustfs:1.0.3`, `fake-gcs-server:1.52`, `azurite:3.34.0`), not hosted production cloud accounts.
 
 ---
 
