@@ -1,69 +1,33 @@
-<p align="left">
-  <img src="docs/assets/logo.svg" alt="piism" width="36" height="36" align="absmiddle" />
-  <strong style="font-size: 1.75rem;"> piism</strong>
-</p>
+![piism](docs/assets/banner.svg)
+
+**piism** is an offline-first Go CLI for PII discovery, mathematical validation, and deterministic 128-bit `HMAC-SHA256` pseudonymization across data files, cloud object storage, and PostgreSQL. It ships as a single static binary with no external runtime dependencies and includes regional banking rules for Egypt and MENA alongside GDPR and PCI-DSS checks.
 
 [![CI](https://github.com/Ahmed-Gomaa1/piism/actions/workflows/ci.yml/badge.svg)](https://github.com/Ahmed-Gomaa1/piism/actions/workflows/ci.yml)
 [![Go](https://img.shields.io/badge/Go-1.26+-00ADD8.svg)](https://go.dev/)
+[![Release](https://img.shields.io/github/v/release/Ahmed-Gomaa1/piism)](https://github.com/Ahmed-Gomaa1/piism/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-
-## Now Scanning
-
-![Parquet](https://img.shields.io/badge/Apache_Parquet-50A6E0?style=flat-square&logo=apacheparquet&logoColor=white)
-![CSV](https://img.shields.io/badge/CSV_%2F_TSV-2F855A?style=flat-square)
-![JSONL](https://img.shields.io/badge/JSONL_%2F_NDJSON-334155?style=flat-square&logo=json&logoColor=white)
-![GZIP](https://img.shields.io/badge/GZIP_(.gz)-475569?style=flat-square)
-![S3](https://img.shields.io/badge/Amazon_S3_%2F_R2_%2F_MinIO-FF9900?style=flat-square&logo=amazons3&logoColor=white)
-![GCS](https://img.shields.io/badge/Google_Cloud_Storage-4285F4?style=flat-square&logo=googlecloudstorage&logoColor=white)
-![Azure Blob](https://img.shields.io/badge/Azure_Blob-0078D4?style=flat-square&logo=microsoftazure&logoColor=white)
-![PostgreSQL](https://img.shields.io/badge/PostgreSQL_(Read--Only)-336791?style=flat-square&logo=postgresql&logoColor=white)
-
-## What is `piism`?
-
-`piism` is an offline-first Go CLI for PII discovery, mathematical validation, and deterministic `HMAC-SHA256` pseudonymization across data files, cloud object storage, and PostgreSQL. It ships as a single static binary with no external runtime dependencies and includes regional banking rules for Egypt and MENA alongside GDPR and PCI-DSS checks.
-
-### Discovery
-Streams local Parquet, CSV, JSONL, `.gz` archives, logs, `stdin`, cloud objects (`s3://`, `gs://`, `az://` using HTTP `206 Range` reads for uncompressed Parquet), and read-only PostgreSQL tables. Supports SARIF 2.1.0 for GitHub Code Scanning, offline Markdown/HTML compliance reports, and `piism init --from-scan` policy scaffolding.
-
-### Validation
-Every regex candidate passes a mathematical or domain validator before reporting to cut down false positives on order and batch IDs: ISO/IEC 7812 BIN/IIN + Luhn (including Egypt Meeza `5078` and Saudi Mada `9682`), 25-country IBAN ISO 7064 MOD-97, Egyptian National ID calendar DOB + governorate codes, HMRC/SSA checks, Shannon entropy, and Eastern Arabic (`٠-٩`) / Persian (`۰-۹`) digit normalization.
-
-### Join-Safe Pseudonymization
-Masks only verified sensitive spans with 128-bit keyed `HMAC-SHA256` using an env-only secret key (`PIISM_KEY`). Formatting differences are canonicalized before hashing (`Ahmed@NBK.com` = `ahmed@nbk.com`, `+20 10-1234-5678` = `01012345678` = `٠١٠١٢٣٤٥٦٧٨`, `٣٠١...` = `301...`, and `force_mask_columns` across tables) while keeping non-string Parquet columns (`INT64`, `DATE`, `TIMESTAMP`, `DECIMAL`, `UUID`, `NULL`, Struct, `LIST`) intact.
 
 ## Demo
 
-Try it in 10 seconds against the bundled sample fixtures (`examples/`):
+![piism terminal demo](docs/assets/demo.gif)
+
+Try it locally against the bundled sample fixtures (`examples/`), or grab a prebuilt Linux/macOS/Windows binary from [Releases](https://github.com/Ahmed-Gomaa1/piism/releases):
 
 ```bash
 go install github.com/Ahmed-Gomaa1/piism/cmd/piism@latest
 piism scan examples/
 ```
 
-Or inside an air-gapped container (`FROM scratch`, no network):
+Or run completely offline inside an air-gapped container (`FROM scratch`, no network):
 
 ```bash
 docker build -t piism .
 docker run --rm --network=none -v "$PWD:/data:ro" piism scan /data/examples
 ```
 
-Example terminal output (truncated for brevity; matched values are partially redacted in logs by default):
+## Now Scanning
 
-```text
-$ piism scan examples/
-[LEAK DETECTED] piism found 10 issue(s) (10 failing) across 3 source(s) (8 rows, 3 worker(s) in 2ms):
-
-SOURCE                     ROW    COLUMN                 RULE     CATEGORY   PREVIEW
---------------------------------------------------------------------------------------------
-app.log                    2      line                   PII008   SECRET     sk_****zT6
-events.jsonl               1      customer.billing.iban  PII002   FINANCIAL  DE8**** 00
-transactions.csv           2      customer_email         PII003   PII        ahm****com
-transactions.csv           2      swift_notes            PII002   FINANCIAL  EG3****002
-transactions.csv           4      swift_notes            PII001   FINANCIAL  453****366
-... (5 more matches truncated)
-```
-
-Prebuilt static binaries for Linux, macOS, and Windows are attached to [Releases](https://github.com/Ahmed-Gomaa1/piism/releases).
+![Now Scanning](docs/assets/now-scanning.svg)
 
 ## Architecture Overview
 
