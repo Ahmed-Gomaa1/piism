@@ -3,7 +3,6 @@ package config
 import (
 	"fmt"
 	"os"
-	"path"
 	"regexp"
 	"strings"
 
@@ -188,32 +187,79 @@ func (c *Config) IsForceMaskColumn(col string) bool {
 	return false
 }
 
+// normalizeParquetLogicalPath strips Parquet LIST/MAP internal wrapper suffixes
+// (e.g. "tags.list.element" -> "tags", "attrs.key_value.value" -> "attrs") so column policies match naturally.
+func normalizeParquetLogicalPath(col string) string {
+	s := strings.ToLower(strings.TrimSpace(col))
+	for {
+		switch {
+		case strings.HasSuffix(s, ".list.element"):
+			s = strings.TrimSuffix(s, ".list.element")
+		case strings.HasSuffix(s, ".list.item"):
+			s = strings.TrimSuffix(s, ".list.item")
+		case strings.HasSuffix(s, ".key_value.value"):
+			s = strings.TrimSuffix(s, ".key_value.value")
+		case strings.HasSuffix(s, ".key_value.key"):
+			s = strings.TrimSuffix(s, ".key_value.key")
+		default:
+			return s
+		}
+	}
+}
+
+// wildcardMatch matches '*' (any sequence including '/') and '?' (any single rune) in O(N*M) time.
+func wildcardMatch(pattern, s string) bool {
+	p := []rune(pattern)
+	t := []rune(s)
+	pi, ti := 0, 0
+	starIdx, matchIdx := -1, 0
+	for ti < len(t) {
+		if pi < len(p) && (p[pi] == '?' || p[pi] == t[ti]) {
+			pi++
+			ti++
+		} else if pi < len(p) && p[pi] == '*' {
+			starIdx = pi
+			matchIdx = ti
+			pi++
+		} else if starIdx != -1 {
+			pi = starIdx + 1
+			matchIdx++
+			ti = matchIdx
+		} else {
+			return false
+		}
+	}
+	for pi < len(p) && p[pi] == '*' {
+		pi++
+	}
+	return pi == len(p)
+}
+
 func matchColumnList(col string, patterns []string) bool {
 	lowCol := strings.ToLower(strings.TrimSpace(col))
-	// Also test the leaf segment of nested JSON paths (e.g., "customer.full_name" -> "full_name").
-	leaf := lowCol
-	if idx := strings.LastIndex(lowCol, "."); idx >= 0 {
-		leaf = lowCol[idx+1:]
+	logicalCol := normalizeParquetLogicalPath(lowCol)
+	// Also test the leaf segment of nested paths (e.g., "customer.full_name" -> "full_name").
+	leaf := logicalCol
+	if idx := strings.LastIndex(logicalCol, "."); idx >= 0 {
+		leaf = logicalCol[idx+1:]
 	}
 	for _, pat := range patterns {
 		lowPat := strings.ToLower(strings.TrimSpace(pat))
 		if lowPat == "" {
 			continue
 		}
-		if lowCol == lowPat || leaf == lowPat {
+		if lowCol == lowPat || logicalCol == lowPat || leaf == lowPat {
 			return true
 		}
-		if ok, _ := path.Match(lowPat, lowCol); ok {
-			return true
-		}
-		if ok, _ := path.Match(lowPat, leaf); ok {
+		if wildcardMatch(lowPat, lowCol) || wildcardMatch(lowPat, logicalCol) || wildcardMatch(lowPat, leaf) {
 			return true
 		}
 	}
 	return false
 }
 
-// ShouldIgnoreValue checks if a detected token value matches any ignore_patterns entry.
+// ShouldIgnoreValue checks if a detected token value matches any ignore_patterns entry
+// (supports '*' wildcards across '/' so DB URIs and URLs match cleanly).
 func (c *Config) ShouldIgnoreValue(val string) bool {
 	if c == nil || len(c.IgnorePatterns) == 0 {
 		return false
@@ -224,10 +270,7 @@ func (c *Config) ShouldIgnoreValue(val string) bool {
 		if lowPat == "" {
 			continue
 		}
-		if lowVal == lowPat {
-			return true
-		}
-		if ok, _ := path.Match(lowPat, lowVal); ok {
+		if lowVal == lowPat || wildcardMatch(lowPat, lowVal) {
 			return true
 		}
 	}

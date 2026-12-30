@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,6 +20,40 @@ import (
 )
 
 const rangeChunkSize = 64 * 1024
+
+// SanitizeURI redacts embedded passwords (user:***@host) and strips query tokens (?sig=..., ?X-Amz-Signature=...)
+// before a URI is written to piism.yaml, reports, SARIF, or stderr error messages.
+func SanitizeURI(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.Contains(trimmed, "://") {
+		return trimmed
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		if q := strings.Index(trimmed, "?"); q >= 0 {
+			return trimmed[:q]
+		}
+		return trimmed
+	}
+	if u.User != nil {
+		if _, hasPass := u.User.Password(); hasPass {
+			u.User = url.UserPassword(u.User.Username(), "***")
+		}
+	}
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String()
+}
+
+func sanitizeNetErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if ue, ok := err.(*url.Error); ok {
+		return fmt.Errorf("%s %s: %w", ue.Op, SanitizeURI(ue.URL), ue.Err)
+	}
+	return err
+}
 
 // IsRemoteURI returns true if target points to a cloud object or HTTP(S) URL.
 func IsRemoteURI(target string) bool {
@@ -50,7 +85,7 @@ func OpenRemote(ctx context.Context, rawURI string) (io.ReadCloser, string, erro
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, "", fmt.Errorf("fetching %s: %w", rawURI, err)
+		return nil, "", fmt.Errorf("fetching %s: %w", SanitizeURI(rawURI), sanitizeNetErr(err))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		_ = resp.Body.Close()
@@ -83,13 +118,17 @@ func (r *RemoteRangeReader) BytesFetched() int64 { return r.bytesFetched.Load() 
 func (r *RemoteRangeReader) RangeRequests() int64 { return r.rangeRequests.Load() }
 
 // OpenRemoteReaderAt prepares a random-access io.ReaderAt for remote Parquet files using
-// HTTP HEAD + GET Range requests. If HEAD is unsupported, falls back transparently to GET buffering.
+// HTTP HEAD + GET Range requests. For presigned HTTP(S) GET URLs that reject HEAD (403/405),
+// probes with GET Range: bytes=0-0 before falling back to full GET buffering.
 func OpenRemoteReaderAt(ctx context.Context, rawURI string) (*RemoteRangeReader, int64, string, error) {
 	client := &http.Client{Timeout: 60 * time.Second}
 	headReq, logicalName, err := buildRemoteRequest(ctx, http.MethodHead, rawURI)
 	if err != nil {
 		return nil, 0, "", err
 	}
+	lowURI := strings.ToLower(strings.TrimSpace(rawURI))
+	isHTTPPresignedCandidate := strings.HasPrefix(lowURI, "http://") || strings.HasPrefix(lowURI, "https://")
+
 	resp, err := client.Do(headReq)
 	if err == nil {
 		_ = resp.Body.Close()
@@ -102,12 +141,57 @@ func OpenRemoteReaderAt(ctx context.Context, rawURI string) (*RemoteRangeReader,
 				etag:   strings.TrimSpace(resp.Header.Get("ETag")),
 			}, resp.ContentLength, logicalName, nil
 		}
-		if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusNotFound {
+		// Presigned GET URLs (S3/GCS/Azure) commonly return 403/405 on HEAD; probe with GET Range instead of failing.
+		if !isHTTPPresignedCandidate && (resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusNotFound) {
+			return nil, 0, "", remoteHTTPError(rawURI, resp.StatusCode)
+		}
+		if resp.StatusCode == http.StatusNotFound {
 			return nil, 0, "", remoteHTTPError(rawURI, resp.StatusCode)
 		}
 	}
 
-	// Fallback for servers that reject HEAD or omit Content-Length.
+	// Probe size via GET Range: bytes=0-0 so presigned GET Parquet URLs still benefit from HTTP 206 Range streaming.
+	if rangeProbeReq, probeName, probeErr := buildRemoteRequest(ctx, http.MethodGet, rawURI); probeErr == nil {
+		rangeProbeReq.Header.Set("Range", "bytes=0-0")
+		if pResp, pErr := client.Do(rangeProbeReq); pErr == nil {
+			if pResp.StatusCode == http.StatusPartialContent {
+				totalSize := parseContentRangeTotal(pResp.Header.Get("Content-Range"))
+				_, _ = io.Copy(io.Discard, pResp.Body)
+				_ = pResp.Body.Close()
+				if totalSize > 0 {
+					return &RemoteRangeReader{
+						ctx:    ctx,
+						client: client,
+						rawURI: rawURI,
+						size:   totalSize,
+						etag:   strings.TrimSpace(pResp.Header.Get("ETag")),
+					}, totalSize, probeName, nil
+				}
+			} else if pResp.StatusCode == http.StatusOK {
+				data, readErr := io.ReadAll(pResp.Body)
+				_ = pResp.Body.Close()
+				if readErr != nil {
+					return nil, 0, "", fmt.Errorf("reading %s: %w", SanitizeURI(rawURI), readErr)
+				}
+				rr := &RemoteRangeReader{
+					ctx:      ctx,
+					client:   client,
+					rawURI:   rawURI,
+					size:     int64(len(data)),
+					fallback: bytes.NewReader(data),
+				}
+				rr.bytesFetched.Store(int64(len(data)))
+				return rr, int64(len(data)), probeName, nil
+			} else {
+				_ = pResp.Body.Close()
+				if pResp.StatusCode == http.StatusForbidden || pResp.StatusCode == http.StatusUnauthorized || pResp.StatusCode == http.StatusNotFound {
+					return nil, 0, "", remoteHTTPError(rawURI, pResp.StatusCode)
+				}
+			}
+		}
+	}
+
+	// Final fallback for servers that reject HEAD and Range probes.
 	rc, name, openErr := OpenRemote(ctx, rawURI)
 	if openErr != nil {
 		return nil, 0, "", openErr
@@ -115,7 +199,7 @@ func OpenRemoteReaderAt(ctx context.Context, rawURI string) (*RemoteRangeReader,
 	defer rc.Close()
 	data, readErr := io.ReadAll(rc)
 	if readErr != nil {
-		return nil, 0, "", fmt.Errorf("reading %s: %w", rawURI, readErr)
+		return nil, 0, "", fmt.Errorf("reading %s: %w", SanitizeURI(rawURI), readErr)
 	}
 	rr := &RemoteRangeReader{
 		ctx:      ctx,
@@ -126,6 +210,22 @@ func OpenRemoteReaderAt(ctx context.Context, rawURI string) (*RemoteRangeReader,
 	}
 	rr.bytesFetched.Store(int64(len(data)))
 	return rr, int64(len(data)), name, nil
+}
+
+func parseContentRangeTotal(hdr string) int64 {
+	slash := strings.LastIndex(hdr, "/")
+	if slash < 0 || slash+1 >= len(hdr) {
+		return 0
+	}
+	totalStr := strings.TrimSpace(hdr[slash+1:])
+	if totalStr == "*" {
+		return 0
+	}
+	n, err := strconv.ParseInt(totalStr, 10, 64)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
 }
 
 // ReadAt satisfies io.ReaderAt using bounded HTTP Range fetches with a 64KB chunk cache.
@@ -190,21 +290,21 @@ func (r *RemoteRangeReader) ReadAt(p []byte, off int64) (int, error) {
 
 	resp, err := r.client.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("range fetch %s [%d-%d]: %w", r.rawURI, fetchStart, fetchEnd, err)
+		return 0, fmt.Errorf("range fetch %s [%d-%d]: %w", SanitizeURI(r.rawURI), fetchStart, fetchEnd, sanitizeNetErr(err))
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusPreconditionFailed {
-		return 0, fmt.Errorf("remote object %s changed during scan (HTTP 412 ETag mismatch)", r.rawURI)
+		return 0, fmt.Errorf("remote object %s changed during scan (HTTP 412 ETag mismatch)", SanitizeURI(r.rawURI))
 	}
 
 	if respETag := strings.TrimSpace(resp.Header.Get("ETag")); r.etag != "" && respETag != "" && respETag != r.etag {
-		return 0, fmt.Errorf("remote object %s changed during scan (ETag %s != %s)", r.rawURI, respETag, r.etag)
+		return 0, fmt.Errorf("remote object %s changed during scan (ETag %s != %s)", SanitizeURI(r.rawURI), respETag, r.etag)
 	}
 
 	body, readErr := io.ReadAll(resp.Body)
 	if readErr != nil {
-		return 0, fmt.Errorf("reading range body %s: %w", r.rawURI, readErr)
+		return 0, fmt.Errorf("reading range body %s: %w", SanitizeURI(r.rawURI), readErr)
 	}
 	r.bytesFetched.Add(int64(len(body)))
 
@@ -247,9 +347,9 @@ func buildRemoteRequest(ctx context.Context, method string, rawURI string) (*htt
 	case "http", "https":
 		req, err := http.NewRequestWithContext(ctx, method, rawURI, nil)
 		if err != nil {
-			return nil, "", err
+			return nil, "", sanitizeNetErr(err)
 		}
-		req.Header.Set("User-Agent", "piism/0.8.0")
+		req.Header.Set("User-Agent", "piism/0.9.0")
 		return req, u.Path, nil
 	default:
 		return nil, "", fmt.Errorf("unsupported remote scheme %q", u.Scheme)
@@ -257,16 +357,17 @@ func buildRemoteRequest(ctx context.Context, method string, rawURI string) (*htt
 }
 
 func remoteHTTPError(rawURI string, code int) error {
-	low := strings.ToLower(rawURI)
+	safe := SanitizeURI(rawURI)
+	low := strings.ToLower(safe)
 	switch {
 	case strings.HasPrefix(low, "s3://"):
-		return fmt.Errorf("S3 HTTP %d for %s (check AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_REGION)", code, rawURI)
+		return fmt.Errorf("S3 HTTP %d for %s (check AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_REGION)", code, safe)
 	case strings.HasPrefix(low, "gs://"):
-		return fmt.Errorf("GCS HTTP %d for %s (set GOOGLE_OAUTH_ACCESS_TOKEN for private buckets)", code, rawURI)
+		return fmt.Errorf("GCS HTTP %d for %s (set GOOGLE_OAUTH_ACCESS_TOKEN for private buckets)", code, safe)
 	case strings.HasPrefix(low, "az://"):
-		return fmt.Errorf("Azure Blob HTTP %d for %s (set AZURE_STORAGE_SAS_TOKEN for private containers)", code, rawURI)
+		return fmt.Errorf("Azure Blob HTTP %d for %s (set AZURE_STORAGE_SAS_TOKEN for private containers)", code, safe)
 	default:
-		return fmt.Errorf("HTTP %d fetching %s", code, rawURI)
+		return fmt.Errorf("HTTP %d fetching %s", code, safe)
 	}
 }
 
@@ -295,9 +396,9 @@ func buildS3Request(ctx context.Context, method string, u *url.URL) (*http.Reque
 
 	req, err := http.NewRequestWithContext(ctx, method, targetURL, nil)
 	if err != nil {
-		return nil, "", err
+		return nil, "", sanitizeNetErr(err)
 	}
-	req.Header.Set("User-Agent", "piism/0.8.0")
+	req.Header.Set("User-Agent", "piism/0.9.0")
 
 	accessKey := os.Getenv("AWS_ACCESS_KEY_ID")
 	secretKey := os.Getenv("AWS_SECRET_ACCESS_KEY")
@@ -344,11 +445,12 @@ func SignAWSSigV4WithPayloadHash(req *http.Request, payloadHash, accessKey, secr
 	}
 	signedHeaders := strings.Join(signedHeaderKeys, ";")
 
-	canonPath := req.URL.EscapedPath()
+	canonPath := req.URL.Path
 	if canonPath == "" {
 		canonPath = "/"
 	}
-	canonQuery := req.URL.Query().Encode()
+	canonPath = awsURIEncode(canonPath, false)
+	canonQuery := canonicalAWSQuery(req.URL.Query())
 
 	canonicalRequest := strings.Join([]string{
 		req.Method,
@@ -378,12 +480,50 @@ func SignAWSSigV4WithPayloadHash(req *http.Request, payloadHash, accessKey, secr
 	req.Header.Set("Authorization", authHeader)
 }
 
-func escapeS3Path(key string) string {
-	parts := strings.Split(key, "/")
-	for i, p := range parts {
-		parts[i] = url.PathEscape(p)
+// awsURIEncode implements strict AWS SigV4 RFC 3986 percent-encoding, escaping '=' (%3D),
+// ':', '+', and all non-unreserved bytes so Hive/Spark partition paths like dt=2026-01-01/ sign cleanly.
+func awsURIEncode(s string, encodeSlash bool) string {
+	const hexDigits = "0123456789ABCDEF"
+	var b strings.Builder
+	b.Grow(len(s) + 16)
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isUnreserved := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.' || c == '~'
+		if isUnreserved || (!encodeSlash && c == '/') {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('%')
+			b.WriteByte(hexDigits[c>>4])
+			b.WriteByte(hexDigits[c&0x0F])
+		}
 	}
-	return strings.Join(parts, "/")
+	return b.String()
+}
+
+func canonicalAWSQuery(q url.Values) string {
+	if len(q) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(q))
+	for k := range q {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var parts []string
+	for _, k := range keys {
+		ek := awsURIEncode(k, true)
+		vals := append([]string(nil), q[k]...)
+		sort.Strings(vals)
+		for _, v := range vals {
+			parts = append(parts, ek+"="+awsURIEncode(v, true))
+		}
+	}
+	return strings.Join(parts, "&")
+}
+
+func escapeS3Path(key string) string {
+	return awsURIEncode(key, false)
 }
 
 func sha256Hex(s string) string {
@@ -412,9 +552,9 @@ func buildGCSRequest(ctx context.Context, method string, u *url.URL) (*http.Requ
 
 	req, err := http.NewRequestWithContext(ctx, method, targetURL, nil)
 	if err != nil {
-		return nil, "", err
+		return nil, "", sanitizeNetErr(err)
 	}
-	req.Header.Set("User-Agent", "piism/0.8.0")
+	req.Header.Set("User-Agent", "piism/0.9.0")
 	if tok := strings.TrimSpace(os.Getenv("GOOGLE_OAUTH_ACCESS_TOKEN")); tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
@@ -426,7 +566,7 @@ func buildAzureRequest(ctx context.Context, method string, u *url.URL) (*http.Re
 	trimmedPath := strings.TrimPrefix(u.Path, "/")
 	slash := strings.Index(trimmedPath, "/")
 	if account == "" || slash <= 0 || slash == len(trimmedPath)-1 {
-		return nil, "", fmt.Errorf("invalid Azure URI %q (expected az://account/container/blob)", u.String())
+		return nil, "", fmt.Errorf("invalid Azure URI %q (expected az://account/container/blob)", SanitizeURI(u.String()))
 	}
 	container := trimmedPath[:slash]
 	blob := trimmedPath[slash+1:]
@@ -442,8 +582,8 @@ func buildAzureRequest(ctx context.Context, method string, u *url.URL) (*http.Re
 
 	req, err := http.NewRequestWithContext(ctx, method, targetURL, nil)
 	if err != nil {
-		return nil, "", err
+		return nil, "", sanitizeNetErr(err)
 	}
-	req.Header.Set("User-Agent", "piism/0.8.0")
+	req.Header.Set("User-Agent", "piism/0.9.0")
 	return req, blob, nil
 }

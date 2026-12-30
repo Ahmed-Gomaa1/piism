@@ -12,6 +12,10 @@ import (
 	"strings"
 )
 
+// maxLineBytes caps single-line allocation in JSONL/Text streams (16 MB) so corrupt or
+// newline-less multi-GB binary blobs cannot exhaust memory.
+const maxLineBytes = 16 * 1024 * 1024
+
 // Field represents one named text value extracted from a row (CSV cell, nested JSON path, or log line).
 type Field struct {
 	Column string
@@ -37,8 +41,10 @@ func DetectFormat(explicit string, filename string) string {
 		return f
 	}
 	switch strings.ToLower(filepath.Ext(filename)) {
-	case ".csv", ".tsv":
+	case ".csv":
 		return "csv"
+	case ".tsv":
+		return "tsv"
 	case ".jsonl", ".ndjson", ".json":
 		return "jsonl"
 	case ".parquet", ".pq":
@@ -53,17 +59,19 @@ func OpenStream(r io.Reader, format string, filename string) (Stream, error) {
 	resolved := DetectFormat(format, filename)
 	switch resolved {
 	case "csv":
-		return newCSVStream(r)
+		return newDelimitedStream(r, ',')
+	case "tsv":
+		return newDelimitedStream(r, '\t')
 	case "jsonl":
 		return newJSONLStream(r), nil
 	case "text", "log":
 		return newTextStream(r), nil
 	default:
-		return nil, fmt.Errorf("unsupported format %q (use auto, csv, jsonl, or text)", format)
+		return nil, fmt.Errorf("unsupported format %q (use auto, csv, tsv, jsonl, or text)", format)
 	}
 }
 
-// --- 1. CSV Streaming Reader ---
+// --- 1. CSV / TSV Streaming Reader ---
 
 type csvStream struct {
 	reader  *csv.Reader
@@ -71,8 +79,9 @@ type csvStream struct {
 	rowNum  int
 }
 
-func newCSVStream(r io.Reader) (*csvStream, error) {
+func newDelimitedStream(r io.Reader, comma rune) (*csvStream, error) {
 	cr := csv.NewReader(r)
+	cr.Comma = comma
 	cr.FieldsPerRecord = -1 // Allow variable column counts without aborting entire file
 	cr.LazyQuotes = true
 
@@ -136,9 +145,25 @@ func newJSONLStream(r io.Reader) *jsonlStream {
 	return &jsonlStream{br: bufio.NewReaderSize(r, 64*1024)}
 }
 
+// readBoundedLine reads up to maxLineBytes until '\n' (or EOF) without unbounded allocation.
+func readBoundedLine(br *bufio.Reader) ([]byte, error) {
+	var buf []byte
+	for {
+		frag, err := br.ReadSlice('\n')
+		if len(buf)+len(frag) > maxLineBytes {
+			return nil, fmt.Errorf("line exceeds maximum supported length (%d bytes)", maxLineBytes)
+		}
+		buf = append(buf, frag...)
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		return buf, err
+	}
+}
+
 func (s *jsonlStream) Next() (Record, error) {
 	for {
-		line, err := s.br.ReadBytes('\n')
+		line, err := readBoundedLine(s.br)
 		if len(line) == 0 && err == io.EOF {
 			return Record{}, io.EOF
 		}
@@ -154,8 +179,10 @@ func (s *jsonlStream) Next() (Record, error) {
 			continue
 		}
 
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		dec.UseNumber()
 		var obj any
-		if decErr := json.Unmarshal(trimmed, &obj); decErr != nil {
+		if decErr := dec.Decode(&obj); decErr != nil {
 			// Fall back to scanning raw line text if one JSON line is malformed.
 			return Record{
 				RowNum: s.rowNum,
@@ -169,8 +196,8 @@ func (s *jsonlStream) Next() (Record, error) {
 	}
 }
 
-// flattenJSON walks nested JSON maps and arrays recursively so PII buried inside nested payloads
-// is reported with its exact field path (e.g. "customer.billing.iban" or "items[0].note").
+// flattenJSON walks nested JSON maps and arrays recursively so PII buried inside nested payloads,
+// 64-bit numeric fields, or JSON object keys is reported with its exact field path.
 func flattenJSON(prefix string, v any, out *[]Field) {
 	switch val := v.(type) {
 	case map[string]any:
@@ -178,6 +205,10 @@ func flattenJSON(prefix string, v any, out *[]Field) {
 			nextPath := k
 			if prefix != "" {
 				nextPath = prefix + "." + k
+			}
+			// Also expose key text when it could itself embed PII (e.g. {"ahmed@nbk.com": {...}}).
+			if strings.ContainsAny(k, "@+0123456789:-") {
+				*out = append(*out, Field{Column: nextPath + ".$key", Value: k})
 			}
 			flattenJSON(nextPath, child, out)
 		}
@@ -188,8 +219,9 @@ func flattenJSON(prefix string, v any, out *[]Field) {
 		}
 	case string:
 		*out = append(*out, Field{Column: prefix, Value: val})
+	case json.Number:
+		*out = append(*out, Field{Column: prefix, Value: val.String()})
 	case float64:
-		// Preserve exact integer representation for numeric IDs/cards stored as JSON numbers.
 		*out = append(*out, Field{Column: prefix, Value: strconv.FormatFloat(val, 'f', -1, 64)})
 	}
 }
@@ -206,15 +238,15 @@ func newTextStream(r io.Reader) *textStream {
 }
 
 func (s *textStream) Next() (Record, error) {
-	line, err := s.br.ReadString('\n')
-	if len(line) == 0 && err == io.EOF {
+	rawLine, err := readBoundedLine(s.br)
+	if len(rawLine) == 0 && err == io.EOF {
 		return Record{}, io.EOF
 	}
 	if err != nil && err != io.EOF {
 		return Record{}, err
 	}
 	s.rowNum++
-	cleaned := strings.TrimRight(line, "\r\n")
+	cleaned := strings.TrimRight(string(rawLine), "\r\n")
 	if s.rowNum == 1 {
 		cleaned = strings.TrimPrefix(cleaned, "\uFEFF")
 	}

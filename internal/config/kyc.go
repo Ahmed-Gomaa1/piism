@@ -34,23 +34,49 @@ var kycColumnSuffixes = []string{
 	"_home_address", "_mailing_address", "_billing_address", "_date_of_birth",
 }
 
+// nonPersonParentSegments prevents generic nested fields like product.name, bank.name,
+// or branch.name from being misclassified as personal KYC columns.
+var nonPersonParentSegments = map[string]bool{
+	"product": true, "products": true, "bank": true, "banks": true, "branch": true, "branches": true,
+	"company": true, "companies": true, "merchant": true, "merchants": true, "vendor": true,
+	"store": true, "org": true, "organization": true, "currency": true, "country": true,
+	"region": true, "city": true, "table": true, "schema": true, "database": true, "db": true,
+	"file": true, "bucket": true, "service": true, "app": true, "plan": true, "tier": true,
+	"rule": true, "category": true, "status": true, "role": true, "channel": true, "device": true,
+	"item": true, "items": true, "asset": true, "campaign": true, "project": true, "team": true,
+}
+
 // IsLikelyKYCColumn returns true if col (or its nested leaf name) matches common English or Arabic
 // banking KYC columns (customer names, addresses, dates of birth) that benefit from force_mask_columns.
 func IsLikelyKYCColumn(col string) bool {
-	norm := strings.ToLower(strings.TrimSpace(col))
-	if norm == "" {
+	full := normalizeParquetLogicalPath(col)
+	if full == "" {
 		return false
 	}
-	if idx := strings.LastIndex(norm, "."); idx >= 0 {
-		norm = norm[idx+1:]
+	parent := ""
+	leaf := full
+	if idx := strings.LastIndex(full, "."); idx >= 0 {
+		parent = full[:idx]
+		leaf = full[idx+1:]
+		if pIdx := strings.LastIndex(parent, "."); pIdx >= 0 {
+			parent = parent[pIdx+1:]
+		}
+		// Strip array index brackets like "items[0]" -> "items".
+		if br := strings.Index(parent, "["); br >= 0 {
+			parent = parent[:br]
+		}
 	}
-	norm = strings.ReplaceAll(norm, "-", "_")
-	norm = strings.ReplaceAll(norm, " ", "_")
-	if kycColumnExactNames[norm] {
+	leaf = strings.ReplaceAll(leaf, "-", "_")
+	leaf = strings.ReplaceAll(leaf, " ", "_")
+	// Guard bare "name" / "address" under non-person parent entities (product.name, bank.name, branch.address).
+	if (leaf == "name" || leaf == "address") && parent != "" && nonPersonParentSegments[parent] {
+		return false
+	}
+	if kycColumnExactNames[leaf] {
 		return true
 	}
 	for _, suf := range kycColumnSuffixes {
-		if strings.HasSuffix(norm, suf) {
+		if strings.HasSuffix(leaf, suf) {
 			return true
 		}
 	}
@@ -67,14 +93,23 @@ func SuggestKYCColumns(observedCols []string) []string {
 		if clean == "" {
 			continue
 		}
-		leaf := clean
-		if idx := strings.LastIndex(clean, "."); idx >= 0 {
-			leaf = clean[idx+1:]
+		if !IsLikelyKYCColumn(clean) {
+			continue
 		}
-		low := strings.ToLower(leaf)
-		if IsLikelyKYCColumn(low) && !seen[low] {
-			seen[low] = true
-			out = append(out, leaf)
+		logical := normalizeParquetLogicalPath(clean)
+		leaf := logical
+		if idx := strings.LastIndex(logical, "."); idx >= 0 {
+			leaf = logical[idx+1:]
+		}
+		// Keep full qualified path when bare "name" or "address" is nested (e.g. "customer.name")
+		// so force_mask_columns doesn't over-broadly match unrelated columns.
+		suggestion := leaf
+		if (leaf == "name" || leaf == "address") && strings.Contains(logical, ".") {
+			suggestion = logical
+		}
+		if !seen[suggestion] {
+			seen[suggestion] = true
+			out = append(out, suggestion)
 		}
 	}
 	sort.Strings(out)

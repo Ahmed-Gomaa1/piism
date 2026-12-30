@@ -164,6 +164,7 @@ const complianceHTMLTemplate = `<!DOCTYPE html>
   .kpi .label { font-size: 0.78rem; color: #475569; text-transform: uppercase; }
   .kpi .val { font-size: 1.2rem; font-weight: 700; margin-top: 4px; }
   .badge-pass { color: #065f46; background: #d1fae5; padding: 3px 10px; border-radius: 99px; font-weight: 600; font-size: 0.85rem; }
+  .badge-warn { color: #92400e; background: #fef3c7; padding: 3px 10px; border-radius: 99px; font-weight: 600; font-size: 0.85rem; }
   .badge-fail { color: #991b1b; background: #fee2e2; padding: 3px 10px; border-radius: 99px; font-weight: 600; font-size: 0.85rem; }
   table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 0.9rem; }
   th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid #e2e8f0; }
@@ -175,7 +176,7 @@ const complianceHTMLTemplate = `<!DOCTYPE html>
 <body>
 <div class="card">
   <h1>piism Data Privacy &amp; Compliance Report
-    {{if .Failed}}<span class="badge-fail">FAIL ({{.FailingMatches}} failing)</span>{{else}}<span class="badge-pass">PASS</span>{{end}}
+    {{if .Failed}}<span class="badge-fail">FAIL ({{.FailingMatches}} failing)</span>{{else if .Warned}}<span class="badge-warn">WARN ({{.TotalMatches}} non-failing)</span>{{else}}<span class="badge-pass">PASS</span>{{end}}
   </h1>
   <div class="meta">
     <div class="kpi"><div class="label">Version</div><div class="val">v{{.Version}}</div></div>
@@ -229,6 +230,7 @@ func WriteComplianceHTML(w io.Writer, version string, rep engine.Report, observe
 		Version        string
 		GeneratedAt    string
 		Failed         bool
+		Warned         bool
 		FilesScanned   int
 		RowsScanned    int
 		TotalMatches   int
@@ -240,6 +242,7 @@ func WriteComplianceHTML(w io.Writer, version string, rep engine.Report, observe
 		Version:        version,
 		GeneratedAt:    time.Now().UTC().Format(time.RFC3339),
 		Failed:         rep.FailingMatches > 0,
+		Warned:         rep.FailingMatches == 0 && rep.TotalMatches > 0,
 		FilesScanned:   rep.FilesScanned,
 		RowsScanned:    rep.RowsScanned,
 		TotalMatches:   rep.TotalMatches,

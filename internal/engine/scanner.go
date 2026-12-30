@@ -34,12 +34,17 @@ type Match struct {
 	Failing    bool              `json:"failing"`
 }
 
+// defaultMaxReportMatches caps in-memory Match detail storage so scanning millions of leaking
+// rows cannot exhaust RAM; TotalMatches and FailingMatches always reflect exact totals.
+const defaultMaxReportMatches = 100_000
+
 // Report is the aggregated audit result returned by a concurrent scan.
 type Report struct {
 	FilesScanned    int      `json:"files_scanned"`
 	RowsScanned     int      `json:"rows_scanned"`
 	TotalMatches    int      `json:"total_matches"`
 	FailingMatches  int      `json:"failing_matches"`
+	Truncated       bool     `json:"truncated,omitempty"`
 	WorkersUsed     int      `json:"workers_used"`
 	DurationMs      int64    `json:"duration_ms"`
 	ObservedColumns []string `json:"observed_columns,omitempty"`
@@ -52,25 +57,43 @@ type Options struct {
 	ShowValues  bool
 	Workers     int            // <= 0 defaults to runtime.NumCPU()
 	SampleLimit int            // <= 0 scans all rows; > 0 stops after N rows per file/table
+	MaxMatches  int            // <= 0 defaults to defaultMaxReportMatches (100,000); < 0 disables cap
 	Tables      []string       // Optional table filter for PostgreSQL URIs
 	Policy      *config.Config // Optional piism.yaml governance policy
 }
 
+func effectiveMaxMatches(opts Options) int {
+	if opts.MaxMatches < 0 {
+		return -1
+	}
+	if opts.MaxMatches == 0 {
+		return defaultMaxReportMatches
+	}
+	return opts.MaxMatches
+}
+
 type fileResult struct {
-	path    string
-	rows    int
-	cols    []string
-	matches []Match
-	err     error
+	path           string
+	rows           int
+	cols           []string
+	matches        []Match
+	totalMatches   int
+	failingMatches int
+	truncated      bool
+	err            error
 }
 
 // SafePreview masks the middle of a sensitive value so raw secrets never leak into CI logs.
 // Uses runes so multi-byte UTF-8 values (e.g., Eastern Arabic numerals ٠-٩) are never sliced mid-character.
+// Short identifiers (<= 12 runes, such as UK NINO or US SSN) reveal at most 2 prefix and 2 suffix chars.
 func SafePreview(val string) string {
 	runes := []rune(val)
 	n := len(runes)
 	if n <= 6 {
 		return strings.Repeat("*", n)
+	}
+	if n <= 12 {
+		return string(runes[:2]) + "****" + string(runes[n-2:])
 	}
 	return string(runes[:3]) + "****" + string(runes[n-3:])
 }
@@ -168,6 +191,7 @@ func ScanTargets(ctx context.Context, targets []string, eng *detector.Engine, op
 // instead of downloading the entire object into memory.
 func ScanRemoteURI(ctx context.Context, uri string, eng *detector.Engine, opts Options) (Report, error) {
 	start := time.Now()
+	safeLabel := source.SanitizeURI(uri)
 	hintPath := source.RemoteLogicalPath(uri)
 
 	if !strings.HasSuffix(strings.ToLower(hintPath), ".gz") && reader.DetectFormat(opts.Format, hintPath) == "parquet" {
@@ -180,16 +204,19 @@ func ScanRemoteURI(ctx context.Context, uri string, eng *detector.Engine, opts O
 			return Report{Matches: []Match{}}, pErr
 		}
 		defer ps.Close()
-		rows, cols, matches, scanErr := scanRecordStream(ps, uri, eng, opts)
-		if scanErr != nil {
-			return Report{Matches: []Match{}}, scanErr
+		res := scanRecordStream(ps, safeLabel, eng, opts)
+		if res.err != nil {
+			return Report{Matches: []Match{}}, res.err
 		}
 		rep := Report{
 			FilesScanned:    1,
-			RowsScanned:     rows,
+			RowsScanned:     res.rows,
+			TotalMatches:    res.totalMatches,
+			FailingMatches:  res.failingMatches,
+			Truncated:       res.truncated,
 			WorkersUsed:     1,
-			ObservedColumns: cols,
-			Matches:         matches,
+			ObservedColumns: res.cols,
+			Matches:         res.matches,
 		}
 		finalizeReport(&rep, start)
 		return rep, nil
@@ -205,69 +232,86 @@ func ScanRemoteURI(ctx context.Context, uri string, eng *detector.Engine, opts O
 	if strings.HasSuffix(strings.ToLower(logicalName), ".gz") {
 		gz, gzErr := gzip.NewReader(rc)
 		if gzErr != nil {
-			return Report{Matches: []Match{}}, fmt.Errorf("opening remote gzip %s: %w", uri, gzErr)
+			return Report{Matches: []Match{}}, fmt.Errorf("opening remote gzip %s: %w", safeLabel, gzErr)
 		}
 		defer gz.Close()
 		r = gz
 		logicalName = logicalName[:len(logicalName)-3]
 	}
 
-	var rows int
-	var cols []string
-	var matches []Match
+	var res streamScanResult
 	if reader.DetectFormat(opts.Format, logicalName) == "parquet" {
 		data, readErr := io.ReadAll(r)
 		if readErr != nil {
-			return Report{Matches: []Match{}}, fmt.Errorf("downloading remote gzipped parquet %s: %w", uri, readErr)
+			return Report{Matches: []Match{}}, fmt.Errorf("downloading remote gzipped parquet %s: %w", safeLabel, readErr)
 		}
 		ps, pErr := reader.OpenParquetReaderAt(bytes.NewReader(data), int64(len(data)))
 		if pErr != nil {
 			return Report{Matches: []Match{}}, pErr
 		}
 		defer ps.Close()
-		rows, cols, matches, err = scanRecordStream(ps, uri, eng, opts)
+		res = scanRecordStream(ps, safeLabel, eng, opts)
 	} else {
-		rows, cols, matches, err = scanStream(r, uri, logicalName, eng, opts)
+		res = scanStream(r, safeLabel, logicalName, eng, opts)
 	}
-	if err != nil {
-		return Report{Matches: []Match{}}, err
+	if res.err != nil {
+		return Report{Matches: []Match{}}, res.err
 	}
 
 	rep := Report{
 		FilesScanned:    1,
-		RowsScanned:     rows,
+		RowsScanned:     res.rows,
+		TotalMatches:    res.totalMatches,
+		FailingMatches:  res.failingMatches,
+		Truncated:       res.truncated,
 		WorkersUsed:     1,
-		ObservedColumns: cols,
-		Matches:         matches,
+		ObservedColumns: res.cols,
+		Matches:         res.matches,
 	}
 	finalizeReport(&rep, start)
 	return rep, nil
 }
 
-// ScanPostgresURI samples rows read-only from PostgreSQL tables and scans them against all rules.
+// ScanPostgresURI streams sampled rows read-only from PostgreSQL tables and scans them in bounded memory.
 func ScanPostgresURI(ctx context.Context, dbURI string, eng *detector.Engine, opts Options) (Report, error) {
 	start := time.Now()
-	samples, err := source.SamplePostgres(ctx, dbURI, opts.Tables, opts.SampleLimit)
-	if err != nil {
-		return Report{Matches: []Match{}}, err
-	}
-
+	maxCap := effectiveMaxMatches(opts)
 	rep := Report{
 		WorkersUsed: 1,
 		Matches:     []Match{},
 	}
+	tableSet := make(map[string]bool)
 	colSet := make(map[string]bool)
-	for _, tbl := range samples {
-		rep.FilesScanned++
-		for _, rec := range tbl.Records {
-			rep.RowsScanned++
+
+	err := source.StreamPostgres(ctx, dbURI, opts.Tables, opts.SampleLimit, func(tableLabel string, rec reader.Record) error {
+		if !tableSet[tableLabel] {
+			tableSet[tableLabel] = true
+			rep.FilesScanned++
+		}
+		rep.RowsScanned++
+		if rec.RowNum <= 50 {
 			for _, f := range rec.Fields {
 				if f.Column != "" {
 					colSet[f.Column] = true
 				}
 			}
-			rep.Matches = append(rep.Matches, scanRecord(rec, tbl.TableLabel, eng, opts)...)
 		}
+		rowMatches := scanRecord(rec, tableLabel, eng, opts)
+		for _, m := range rowMatches {
+			rep.TotalMatches++
+			if m.Failing {
+				rep.FailingMatches++
+			}
+			if maxCap < 0 || len(rep.Matches) < maxCap {
+				rep.Matches = append(rep.Matches, m)
+			} else {
+				rep.Truncated = true
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return Report{Matches: []Match{}}, err
 	}
 	rep.ObservedColumns = mapKeysSorted(colSet)
 	finalizeReport(&rep, start)
@@ -307,13 +351,16 @@ func ScanFiles(files []string, eng *detector.Engine, opts Options) (Report, erro
 		go func() {
 			defer wg.Done()
 			for path := range jobs {
-				rows, cols, matches, err := scanSingleFile(path, eng, opts)
+				sr := scanSingleFile(path, eng, opts)
 				results <- fileResult{
-					path:    path,
-					rows:    rows,
-					cols:    cols,
-					matches: matches,
-					err:     err,
+					path:           path,
+					rows:           sr.rows,
+					cols:           sr.cols,
+					matches:        sr.matches,
+					totalMatches:   sr.totalMatches,
+					failingMatches: sr.failingMatches,
+					truncated:      sr.truncated,
+					err:            sr.err,
 				}
 			}
 		}()
@@ -330,6 +377,7 @@ func ScanFiles(files []string, eng *detector.Engine, opts Options) (Report, erro
 	}()
 
 	var firstErr error
+	maxCap := effectiveMaxMatches(opts)
 	colSet := make(map[string]bool)
 	for res := range results {
 		if res.err != nil && firstErr == nil {
@@ -338,10 +386,29 @@ func ScanFiles(files []string, eng *detector.Engine, opts Options) (Report, erro
 		}
 		report.FilesScanned++
 		report.RowsScanned += res.rows
+		report.TotalMatches += res.totalMatches
+		report.FailingMatches += res.failingMatches
+		if res.truncated {
+			report.Truncated = true
+		}
 		for _, c := range res.cols {
 			colSet[c] = true
 		}
-		report.Matches = append(report.Matches, res.matches...)
+		if maxCap < 0 {
+			report.Matches = append(report.Matches, res.matches...)
+		} else {
+			rem := maxCap - len(report.Matches)
+			if rem > 0 {
+				if len(res.matches) <= rem {
+					report.Matches = append(report.Matches, res.matches...)
+				} else {
+					report.Matches = append(report.Matches, res.matches[:rem]...)
+					report.Truncated = true
+				}
+			} else if len(res.matches) > 0 {
+				report.Truncated = true
+			}
+		}
 	}
 
 	if firstErr != nil {
@@ -356,23 +423,36 @@ func ScanFiles(files []string, eng *detector.Engine, opts Options) (Report, erro
 // ScanReader scans an io.Reader (such as stdin) in bounded memory.
 func ScanReader(r io.Reader, label string, eng *detector.Engine, opts Options) (Report, error) {
 	start := time.Now()
-	rows, cols, matches, err := scanStream(r, label, label, eng, opts)
+	res := scanStream(r, label, label, eng, opts)
 	rep := Report{
 		FilesScanned:    1,
-		RowsScanned:     rows,
+		RowsScanned:     res.rows,
+		TotalMatches:    res.totalMatches,
+		FailingMatches:  res.failingMatches,
+		Truncated:       res.truncated,
 		WorkersUsed:     1,
-		ObservedColumns: cols,
-		Matches:         matches,
+		ObservedColumns: res.cols,
+		Matches:         res.matches,
 	}
 	finalizeReport(&rep, start)
-	return rep, err
+	return rep, res.err
 }
 
-func scanSingleFile(path string, eng *detector.Engine, opts Options) (int, []string, []Match, error) {
+type streamScanResult struct {
+	rows           int
+	cols           []string
+	matches        []Match
+	totalMatches   int
+	failingMatches int
+	truncated      bool
+	err            error
+}
+
+func scanSingleFile(path string, eng *detector.Engine, opts Options) streamScanResult {
 	if reader.DetectFormat(opts.Format, path) == "parquet" {
 		ps, err := reader.OpenParquetFile(path)
 		if err != nil {
-			return 0, nil, nil, err
+			return streamScanResult{err: err}
 		}
 		defer ps.Close()
 		return scanRecordStream(ps, path, eng, opts)
@@ -380,7 +460,7 @@ func scanSingleFile(path string, eng *detector.Engine, opts Options) (int, []str
 
 	f, err := os.Open(path)
 	if err != nil {
-		return 0, nil, nil, err
+		return streamScanResult{err: err}
 	}
 	defer f.Close()
 
@@ -389,7 +469,7 @@ func scanSingleFile(path string, eng *detector.Engine, opts Options) (int, []str
 	if strings.HasSuffix(strings.ToLower(path), ".gz") {
 		gz, gzErr := gzip.NewReader(f)
 		if gzErr != nil {
-			return 0, nil, nil, fmt.Errorf("opening gzip stream: %w", gzErr)
+			return streamScanResult{err: fmt.Errorf("opening gzip stream: %w", gzErr)}
 		}
 		defer gz.Close()
 		r = gz
@@ -399,39 +479,54 @@ func scanSingleFile(path string, eng *detector.Engine, opts Options) (int, []str
 	return scanStream(r, path, logicalName, eng, opts)
 }
 
-func scanStream(r io.Reader, reportLabel string, formatHint string, eng *detector.Engine, opts Options) (int, []string, []Match, error) {
+func scanStream(r io.Reader, reportLabel string, formatHint string, eng *detector.Engine, opts Options) streamScanResult {
 	stream, err := reader.OpenStream(r, opts.Format, formatHint)
 	if err != nil {
-		return 0, nil, nil, err
+		return streamScanResult{err: err}
 	}
 	return scanRecordStream(stream, reportLabel, eng, opts)
 }
 
-func scanRecordStream(stream reader.Stream, label string, eng *detector.Engine, opts Options) (int, []string, []Match, error) {
-	rows := 0
-	var matches []Match
+func scanRecordStream(stream reader.Stream, label string, eng *detector.Engine, opts Options) streamScanResult {
+	maxCap := effectiveMaxMatches(opts)
+	var out streamScanResult
 	colSet := make(map[string]bool)
 	for {
-		if opts.SampleLimit > 0 && rows >= opts.SampleLimit {
-			return rows, mapKeysSorted(colSet), matches, nil
+		if opts.SampleLimit > 0 && out.rows >= opts.SampleLimit {
+			out.cols = mapKeysSorted(colSet)
+			return out
 		}
 		rec, err := stream.Next()
 		if err == io.EOF {
-			return rows, mapKeysSorted(colSet), matches, nil
+			out.cols = mapKeysSorted(colSet)
+			return out
 		}
 		if err != nil {
-			return rows, mapKeysSorted(colSet), matches, err
+			out.cols = mapKeysSorted(colSet)
+			out.err = err
+			return out
 		}
-		rows++
+		out.rows++
 		// Capture column headers from early rows (handles nested JSON keys without scanning 1M map inserts).
-		if rows <= 50 {
+		if out.rows <= 50 {
 			for _, f := range rec.Fields {
-				if f.Column != "" && f.Column != "line" && f.Column != "$raw" {
+				if f.Column != "" && f.Column != "line" && f.Column != "$raw" && !strings.HasSuffix(f.Column, ".$key") {
 					colSet[f.Column] = true
 				}
 			}
 		}
-		matches = append(matches, scanRecord(rec, label, eng, opts)...)
+		rowMatches := scanRecord(rec, label, eng, opts)
+		for _, m := range rowMatches {
+			out.totalMatches++
+			if m.Failing {
+				out.failingMatches++
+			}
+			if maxCap < 0 || len(out.matches) < maxCap {
+				out.matches = append(out.matches, m)
+			} else {
+				out.truncated = true
+			}
+		}
 	}
 }
 
@@ -473,6 +568,11 @@ func scanRecord(rec reader.Record, label string, eng *detector.Engine, opts Opti
 func mergeReport(dst *Report, src Report) {
 	dst.FilesScanned += src.FilesScanned
 	dst.RowsScanned += src.RowsScanned
+	dst.TotalMatches += src.TotalMatches
+	dst.FailingMatches += src.FailingMatches
+	if src.Truncated {
+		dst.Truncated = true
+	}
 	if src.WorkersUsed > dst.WorkersUsed {
 		dst.WorkersUsed = src.WorkersUsed
 	}
@@ -518,13 +618,15 @@ func finalizeReport(rep *Report, start time.Time) {
 		}
 		return a.RuleID < b.RuleID
 	})
-	rep.TotalMatches = len(rep.Matches)
-	failing := 0
-	for _, m := range rep.Matches {
-		if m.Failing {
-			failing++
+	if !rep.Truncated && rep.TotalMatches < len(rep.Matches) {
+		rep.TotalMatches = len(rep.Matches)
+		failing := 0
+		for _, m := range rep.Matches {
+			if m.Failing {
+				failing++
+			}
 		}
+		rep.FailingMatches = failing
 	}
-	rep.FailingMatches = failing
 	rep.DurationMs = time.Since(start).Milliseconds()
 }

@@ -19,9 +19,10 @@ import (
 	"github.com/Ahmed-Gomaa1/piism/internal/masker"
 	"github.com/Ahmed-Gomaa1/piism/internal/reader"
 	"github.com/Ahmed-Gomaa1/piism/internal/report"
+	"github.com/Ahmed-Gomaa1/piism/internal/source"
 )
 
-const version = "0.8.0"
+const version = "0.9.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -109,14 +110,16 @@ func runInit(args []string, stdout io.Writer, stderr io.Writer) int {
 
 	yamlContent := config.StarterYAML()
 	if strings.TrimSpace(*fromScan) != "" {
+		rawTarget := strings.TrimSpace(*fromScan)
+		safeLabel := source.SanitizeURI(rawTarget)
 		eng := detector.DefaultEngine()
-		rep, err := engine.ScanTargets(context.Background(), []string{strings.TrimSpace(*fromScan)}, eng, engine.Options{
+		rep, err := engine.ScanTargets(context.Background(), []string{rawTarget}, eng, engine.Options{
 			Format:      "auto",
 			SampleLimit: *sampleLimit,
 			Tables:      splitCSVFlag(*tableFlag),
 		})
 		if err != nil {
-			fmt.Fprintf(stderr, "Error scanning %s for --from-scan: %v\n", *fromScan, err)
+			fmt.Fprintf(stderr, "Error scanning %s for --from-scan: %v\n", safeLabel, err)
 			return 2
 		}
 		catSet := make(map[string]bool)
@@ -128,7 +131,7 @@ func runInit(args []string, stdout io.Writer, stderr io.Writer) int {
 			}
 		}
 		yamlContent = config.GenerateYAMLFromScan(config.ScanPolicyHint{
-			TargetLabel:      *fromScan,
+			TargetLabel:      safeLabel,
 			SourcesScanned:   rep.FilesScanned,
 			RowsScanned:      rep.RowsScanned,
 			TotalMatches:     rep.TotalMatches,
@@ -368,21 +371,79 @@ func runMask(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer)
 
 	inputTarget := targets[0]
 	logicalName := inputTarget
-	var outWriter io.Writer
-	if *outPath == "" || *outPath == "-" {
-		outWriter = stdout
-	} else {
-		of, err := os.Create(*outPath)
-		if err != nil {
-			fmt.Fprintf(stderr, "Error creating %s: %v\n", *outPath, err)
-			return 2
-		}
-		defer of.Close()
-		outWriter = of
-	}
-
 	start := time.Now()
 	resolvedFormat := reader.DetectFormat(*formatFlag, logicalName)
+	useTempFile := *outPath != "" && *outPath != "-"
+	wantGzipOut := useTempFile && strings.HasSuffix(strings.ToLower(*outPath), ".gz")
+
+	// Open input BEFORE creating any output file, and write file outputs via a sibling temp file +
+	// atomic rename so `-o input.csv input.csv` or mid-stream errors never truncate/corrupt user data.
+	var tmpFile *os.File
+	var tmpPath string
+	var gzOut *gzip.Writer
+	var outWriter io.Writer
+	committed := false
+	cleanupTmp := func() {
+		if gzOut != nil {
+			_ = gzOut.Close()
+			gzOut = nil
+		}
+		if tmpFile != nil {
+			_ = tmpFile.Close()
+			tmpFile = nil
+		}
+		if tmpPath != "" && !committed {
+			_ = os.Remove(tmpPath)
+		}
+	}
+	defer cleanupTmp()
+
+	initOutput := func(allowGzip bool) error {
+		if !useTempFile {
+			outWriter = stdout
+			return nil
+		}
+		dir := filepath.Dir(*outPath)
+		if dir == "" {
+			dir = "."
+		}
+		tf, err := os.CreateTemp(dir, ".piism-mask-*.tmp")
+		if err != nil {
+			return fmt.Errorf("creating temp output in %s: %w", dir, err)
+		}
+		tmpFile = tf
+		tmpPath = tf.Name()
+		if allowGzip && wantGzipOut {
+			gzOut = gzip.NewWriter(tf)
+			outWriter = gzOut
+		} else {
+			outWriter = tf
+		}
+		return nil
+	}
+
+	commitOutput := func() error {
+		if gzOut != nil {
+			if err := gzOut.Close(); err != nil {
+				return fmt.Errorf("finalizing gzip output: %w", err)
+			}
+			gzOut = nil
+		}
+		if tmpFile != nil {
+			if err := tmpFile.Close(); err != nil {
+				return fmt.Errorf("closing output temp file: %w", err)
+			}
+			tmpFile = nil
+		}
+		if !useTempFile {
+			return nil
+		}
+		if err := atomicReplaceFile(tmpPath, *outPath); err != nil {
+			return err
+		}
+		committed = true
+		return nil
+	}
 
 	// Parquet requires io.ReaderAt to read metadata footer before streaming row groups.
 	if resolvedFormat == "parquet" {
@@ -395,15 +456,25 @@ func runMask(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer)
 			fmt.Fprintf(stderr, "Error opening %s: %v\n", inputTarget, err)
 			return 2
 		}
-		defer f.Close()
 		info, err := f.Stat()
 		if err != nil {
+			_ = f.Close()
 			fmt.Fprintf(stderr, "Error stat %s: %v\n", inputTarget, err)
 			return 2
 		}
+		if err := initOutput(false); err != nil {
+			_ = f.Close()
+			fmt.Fprintf(stderr, "Error: %v\n", err)
+			return 2
+		}
 		stats, err := m.MaskParquet(f, info.Size(), outWriter)
+		_ = f.Close() // Release input handle before atomic rename (required on Windows when input == output).
 		if err != nil {
 			fmt.Fprintf(stderr, "Error masking parquet %s: %v\n", inputTarget, err)
+			return 2
+		}
+		if err := commitOutput(); err != nil {
+			fmt.Fprintf(stderr, "Error committing %s: %v\n", *outPath, err)
 			return 2
 		}
 		fmt.Fprintf(stderr, "[MASKED] mode=%s format=parquet rows=%d tokens_masked=%d duration=%dms\n",
@@ -411,6 +482,8 @@ func runMask(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer)
 		return 0
 	}
 
+	var inFile *os.File
+	var inGz *gzip.Reader
 	var inReader io.Reader
 	if inputTarget == "-" {
 		inReader = stdin
@@ -420,26 +493,46 @@ func runMask(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer)
 			fmt.Fprintf(stderr, "Error opening %s: %v\n", inputTarget, err)
 			return 2
 		}
-		defer f.Close()
+		inFile = f
 		inReader = f
 
 		if strings.HasSuffix(strings.ToLower(inputTarget), ".gz") {
 			gz, gzErr := gzip.NewReader(f)
 			if gzErr != nil {
+				_ = f.Close()
 				fmt.Fprintf(stderr, "Error reading gzip %s: %v\n", inputTarget, gzErr)
 				return 2
 			}
-			defer gz.Close()
+			inGz = gz
 			inReader = gz
 			logicalName = inputTarget[:len(inputTarget)-3]
 			resolvedFormat = reader.DetectFormat(*formatFlag, logicalName)
 		}
 	}
 
+	closeInput := func() {
+		if inGz != nil {
+			_ = inGz.Close()
+			inGz = nil
+		}
+		if inFile != nil {
+			_ = inFile.Close()
+			inFile = nil
+		}
+	}
+	defer closeInput()
+
+	if err := initOutput(true); err != nil {
+		fmt.Fprintf(stderr, "Error: %v\n", err)
+		return 2
+	}
+
 	var stats masker.Stats
 	switch resolvedFormat {
 	case "csv":
 		stats, err = m.MaskCSV(inReader, outWriter)
+	case "tsv":
+		stats, err = m.MaskTSV(inReader, outWriter)
 	case "jsonl":
 		stats, err = m.MaskJSONL(inReader, outWriter)
 	case "text", "log":
@@ -448,14 +541,33 @@ func runMask(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer)
 		fmt.Fprintf(stderr, "Error: unsupported format %q\n", resolvedFormat)
 		return 2
 	}
+	closeInput() // Release input handle before atomic rename (critical on Windows when input == output).
 	if err != nil {
 		fmt.Fprintf(stderr, "Error masking %s: %v\n", inputTarget, err)
+		return 2
+	}
+	if err := commitOutput(); err != nil {
+		fmt.Fprintf(stderr, "Error committing %s: %v\n", *outPath, err)
 		return 2
 	}
 
 	fmt.Fprintf(stderr, "[MASKED] mode=%s format=%s rows=%d tokens_masked=%d duration=%dms\n",
 		*modeFlag, resolvedFormat, stats.RowsProcessed, stats.TokensMasked, time.Since(start).Milliseconds())
 	return 0
+}
+
+func atomicReplaceFile(tmpPath, dstPath string) error {
+	if err := os.Rename(tmpPath, dstPath); err == nil {
+		return nil
+	}
+	// On Windows, os.Rename fails when dstPath already exists; remove only after tmpPath is fully written & closed.
+	if remErr := os.Remove(dstPath); remErr != nil && !os.IsNotExist(remErr) {
+		return fmt.Errorf("replacing %s: %w", dstPath, remErr)
+	}
+	if err := os.Rename(tmpPath, dstPath); err != nil {
+		return fmt.Errorf("renaming %s -> %s: %w", tmpPath, dstPath, err)
+	}
+	return nil
 }
 
 func splitCSVFlag(raw string) []string {

@@ -76,7 +76,7 @@ func (m *Masker) MaskField(column string, text string) (string, int) {
 	}
 	if m.policy != nil && m.policy.IsForceMaskColumn(column) {
 		// Idempotency guard: do not double-mask values already produced by force_mask_columns.
-		if strings.HasPrefix(text, "FIELD_") || text == "[REDACTED_FIELD]" {
+		if isMaskedFieldToken(text) || text == "[REDACTED_FIELD]" {
 			return text, 0
 		}
 		switch m.mode {
@@ -171,7 +171,7 @@ func normalizeForJoin(ruleID string, val string) string {
 		s := strings.ReplaceAll(trimmed, " ", "")
 		s = strings.ReplaceAll(s, "-", "")
 		return strings.ToUpper(s)
-	case "PII005": // Phone: strip formatting and canonicalize local Egyptian mobile (010/011/012/015) & 00-prefix to E.164
+	case "PII005": // Phone: strip formatting and canonicalize local Egyptian mobile (010/011/012/015), +20 010, +20 (0)10 & 00-prefix to E.164
 		var b strings.Builder
 		b.Grow(len(trimmed))
 		for i := 0; i < len(trimmed); i++ {
@@ -185,6 +185,10 @@ func normalizeForJoin(ruleID string, val string) string {
 			s = "+" + s[2:]
 		} else if len(s) == 11 && s[0] == '0' && s[1] == '1' && (s[2] == '0' || s[2] == '1' || s[2] == '2' || s[2] == '5') {
 			s = "+20" + s[1:]
+		}
+		// Collapse Egypt trunk zero after country code: +2001012345678 -> +201012345678 (JOIN-safe with 01012345678).
+		if len(s) == 14 && strings.HasPrefix(s, "+2001") && (s[5] == '0' || s[5] == '1' || s[5] == '2' || s[5] == '5') {
+			s = "+20" + s[4:]
 		}
 		return s
 	case "PII011": // SWIFT/BIC: uppercase
@@ -236,10 +240,21 @@ func formatPreservingToken(ruleID string, hex32 string) string {
 
 // MaskCSV streams a CSV file row by row with bounded memory, keeping headers intact and masking cell values.
 func (m *Masker) MaskCSV(r io.Reader, w io.Writer) (Stats, error) {
+	return m.maskDelimited(r, w, ',')
+}
+
+// MaskTSV streams a tab-separated TSV file row by row with bounded memory.
+func (m *Masker) MaskTSV(r io.Reader, w io.Writer) (Stats, error) {
+	return m.maskDelimited(r, w, '\t')
+}
+
+func (m *Masker) maskDelimited(r io.Reader, w io.Writer, comma rune) (Stats, error) {
 	cr := csv.NewReader(r)
+	cr.Comma = comma
 	cr.FieldsPerRecord = -1
 	cr.LazyQuotes = true
 	cw := csv.NewWriter(w)
+	cw.Comma = comma
 
 	var stats Stats
 	header, err := cr.Read()
@@ -290,8 +305,8 @@ func (m *Masker) MaskCSV(r io.Reader, w io.Writer) (Stats, error) {
 	return stats, cw.Error()
 }
 
-// MaskJSONL streams newline-delimited JSON, surgically masking string values at any nesting depth
-// while preserving valid JSON syntax.
+// MaskJSONL streams newline-delimited JSON, surgically masking string values, numeric PII, and
+// sensitive map keys at any nesting depth while preserving exact 64-bit integer precision via UseNumber.
 func (m *Masker) MaskJSONL(r io.Reader, w io.Writer) (Stats, error) {
 	br := bufio.NewReaderSize(r, 64*1024)
 	bw := bufio.NewWriterSize(w, 64*1024)
@@ -314,8 +329,10 @@ func (m *Masker) MaskJSONL(r io.Reader, w io.Writer) (Stats, error) {
 		}
 
 		stats.RowsProcessed++
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		dec.UseNumber()
 		var obj any
-		if decErr := json.Unmarshal(trimmed, &obj); decErr != nil {
+		if decErr := dec.Decode(&obj); decErr != nil {
 			maskedLine, count := m.MaskString(string(trimmed))
 			stats.TokensMasked += count
 			_, _ = bw.WriteString(maskedLine + "\n")
@@ -348,8 +365,10 @@ func (m *Masker) maskJSONValue(path string, v any) (any, int) {
 			if path != "" {
 				nextPath = path + "." + k
 			}
+			outKey, keyCount := m.MaskString(k)
+			total += keyCount
 			maskedChild, c := m.maskJSONValue(nextPath, child)
-			out[k] = maskedChild
+			out[outKey] = maskedChild
 			total += c
 		}
 		return out, total
@@ -364,16 +383,49 @@ func (m *Masker) maskJSONValue(path string, v any) (any, int) {
 		return out, total
 	case string:
 		return m.MaskField(path, val)
+	case json.Number:
+		// Scan numeric values (e.g., 16-digit PAN or 14-digit NID stored as JSON numbers)
+		// while preserving exact 64-bit integer precision when unmasked.
+		masked, count := m.MaskField(path, val.String())
+		if count > 0 {
+			return masked, count
+		}
+		return val, 0
 	default:
 		return v, 0
 	}
 }
 
-// MaskText streams raw text / log lines (supporting arbitrarily long lines >64KB).
+// isMaskedFieldToken returns true only for exact piism-generated "FIELD_<32 lowercase hex>" tokens,
+// preventing real values starting with "FIELD_" (like "FIELD_OFFICE 42 Baker St") from bypassing masking.
+func isMaskedFieldToken(s string) bool {
+	if len(s) != 38 || !strings.HasPrefix(s, "FIELD_") {
+		return false
+	}
+	for i := 6; i < 38; i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isPEMBeginLine(s string) bool {
+	return strings.Contains(s, "-----BEGIN ") && strings.Contains(s, "PRIVATE KEY-----")
+}
+
+func isPEMEndLine(s string) bool {
+	return strings.Contains(s, "-----END ") && strings.Contains(s, "PRIVATE KEY-----")
+}
+
+// MaskText streams raw text / log lines (supporting arbitrarily long lines >64KB)
+// and tracks multi-line PEM private key blocks so Base64 key bodies never leak after the header.
 func (m *Masker) MaskText(r io.Reader, w io.Writer) (Stats, error) {
 	br := bufio.NewReaderSize(r, 64*1024)
 	bw := bufio.NewWriterSize(w, 64*1024)
 	var stats Stats
+	inPEMBlock := false
 
 	for {
 		line, err := br.ReadString('\n')
@@ -386,6 +438,22 @@ func (m *Masker) MaskText(r io.Reader, w io.Writer) (Stats, error) {
 		stats.RowsProcessed++
 		hasNewline := strings.HasSuffix(line, "\n")
 		body := strings.TrimRight(line, "\r\n")
+
+		if inPEMBlock {
+			if isPEMEndLine(body) {
+				inPEMBlock = false
+			}
+			// Suppress raw Base64 private key body and footer lines completely.
+			if err == io.EOF {
+				break
+			}
+			continue
+		}
+
+		if isPEMBeginLine(body) && !isPEMEndLine(body) {
+			inPEMBlock = true
+		}
+
 		masked, count := m.MaskString(body)
 		stats.TokensMasked += count
 		_, _ = bw.WriteString(masked)

@@ -27,59 +27,82 @@ type TableSample struct {
 // SamplePostgres connects read-only to PostgreSQL and samples up to sampleRows per table.
 // If tables is empty, discovers user tables in non-system schemas via information_schema.tables.
 func SamplePostgres(ctx context.Context, rawURI string, tables []string, sampleRows int) ([]TableSample, error) {
+	var samples []TableSample
+	byLabel := make(map[string]int)
+	err := StreamPostgres(ctx, rawURI, tables, sampleRows, func(tableLabel string, rec reader.Record) error {
+		idx, ok := byLabel[tableLabel]
+		if !ok {
+			idx = len(samples)
+			byLabel[tableLabel] = idx
+			samples = append(samples, TableSample{TableLabel: tableLabel})
+		}
+		samples[idx].Records = append(samples[idx].Records, rec)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return samples, nil
+}
+
+// StreamPostgres connects to PostgreSQL and streams up to sampleRows per table inside an
+// explicit READ ONLY transaction (works through PgBouncer and cannot be bypassed via URI params),
+// skipping binary BYTEA columns and invoking onRow per row in bounded memory.
+func StreamPostgres(ctx context.Context, rawURI string, tables []string, sampleRows int, onRow func(tableLabel string, rec reader.Record) error) error {
 	if sampleRows <= 0 {
 		sampleRows = 1000
 	}
 
 	safeURI, err := enforceReadOnlyPostgresURI(rawURI)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
 	db, err := sql.Open("postgres", safeURI)
 	if err != nil {
-		return nil, fmt.Errorf("opening postgres connection: %w", err)
+		return fmt.Errorf("opening postgres connection (%s): %w", SanitizeURI(rawURI), err)
 	}
 	defer db.Close()
 
 	pingCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if err := db.PingContext(pingCtx); err != nil {
-		return nil, fmt.Errorf("connecting to postgres: %w", err)
+		return fmt.Errorf("connecting to postgres (%s): %w", SanitizeURI(rawURI), err)
 	}
 
 	targetTables := tables
 	if len(targetTables) == 0 {
 		discovered, err := discoverPostgresTables(ctx, db)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		targetTables = discovered
 	}
 
-	var samples []TableSample
 	for _, tbl := range targetTables {
-		recs, err := queryTableSample(ctx, db, tbl, sampleRows)
-		if err != nil {
-			return nil, fmt.Errorf("sampling table %s: %w", tbl, err)
+		label := "postgres:" + tbl
+		if err := streamTableSample(ctx, db, tbl, sampleRows, func(rec reader.Record) error {
+			return onRow(label, rec)
+		}); err != nil {
+			return fmt.Errorf("sampling table %s: %w", tbl, err)
 		}
-		samples = append(samples, TableSample{
-			TableLabel: "postgres:" + tbl,
-			Records:    recs,
-		})
 	}
-	return samples, nil
+	return nil
 }
 
-// enforceReadOnlyPostgresURI appends default_transaction_read_only=on so piism never mutates DB state.
+// enforceReadOnlyPostgresURI removes any caller attempt to pass default_transaction_read_only=off.
+// Read-only enforcement is executed server-side via BeginTx(&sql.TxOptions{ReadOnly: true})
+// so it cannot be bypassed and remains compatible with PgBouncer transaction pooling.
 func enforceReadOnlyPostgresURI(rawURI string) (string, error) {
 	u, err := url.Parse(strings.TrimSpace(rawURI))
 	if err != nil {
 		return "", fmt.Errorf("invalid postgres URI: %w", err)
 	}
 	q := u.Query()
-	if q.Get("default_transaction_read_only") == "" {
-		q.Set("default_transaction_read_only", "on")
+	if strings.EqualFold(q.Get("default_transaction_read_only"), "off") ||
+		strings.EqualFold(q.Get("default_transaction_read_only"), "false") ||
+		q.Get("default_transaction_read_only") == "0" {
+		q.Del("default_transaction_read_only")
 	}
 	u.RawQuery = q.Encode()
 	return u.String(), nil
@@ -93,7 +116,13 @@ WHERE table_type = 'BASE TABLE'
   AND table_schema NOT IN ('pg_catalog', 'information_schema')
 ORDER BY table_schema, table_name`
 
-	rows, err := db.QueryContext(ctx, sqlDiscover)
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, fmt.Errorf("starting read-only discovery tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.QueryContext(ctx, sqlDiscover)
 	if err != nil {
 		return nil, fmt.Errorf("discovering postgres tables: %w", err)
 	}
@@ -123,24 +152,39 @@ func QuotePGIdentifier(raw string) string {
 	return strings.Join(quoted, ".")
 }
 
-func queryTableSample(ctx context.Context, db *sql.DB, tableName string, limit int) ([]reader.Record, error) {
+func streamTableSample(ctx context.Context, db *sql.DB, tableName string, limit int, onRow func(reader.Record) error) error {
 	quoted := QuotePGIdentifier(tableName)
 	if quoted == "" {
-		return nil, fmt.Errorf("empty table name")
+		return fmt.Errorf("empty table name")
 	}
-	query := fmt.Sprintf("SELECT * FROM %s LIMIT %d", quoted, limit)
-	rows, err := db.QueryContext(ctx, query)
+
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return nil, err
+		return fmt.Errorf("starting read-only tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	query := fmt.Sprintf("SELECT * FROM %s LIMIT %d", quoted, limit)
+	rows, err := tx.QueryContext(ctx, query)
+	if err != nil {
+		return err
 	}
 	defer rows.Close()
 
 	cols, err := rows.Columns()
 	if err != nil {
-		return nil, err
+		return err
 	}
 
-	var records []reader.Record
+	skipBinary := make([]bool, len(cols))
+	if colTypes, ctErr := rows.ColumnTypes(); ctErr == nil && len(colTypes) == len(cols) {
+		for i, ct := range colTypes {
+			if strings.EqualFold(ct.DatabaseTypeName(), "BYTEA") {
+				skipBinary[i] = true
+			}
+		}
+	}
+
 	rowNum := 0
 	for rows.Next() {
 		rowNum++
@@ -150,12 +194,12 @@ func queryTableSample(ctx context.Context, db *sql.DB, tableName string, limit i
 			ptrs[i] = &vals[i]
 		}
 		if err := rows.Scan(ptrs...); err != nil {
-			return nil, err
+			return err
 		}
 
 		fields := make([]reader.Field, 0, len(cols))
 		for i, rawVal := range vals {
-			if rawVal == nil {
+			if rawVal == nil || skipBinary[i] {
 				continue
 			}
 			var strVal string
@@ -167,7 +211,9 @@ func queryTableSample(ctx context.Context, db *sql.DB, tableName string, limit i
 			}
 			fields = append(fields, reader.Field{Column: cols[i], Value: strVal})
 		}
-		records = append(records, reader.Record{RowNum: rowNum, Fields: fields})
+		if err := onRow(reader.Record{RowNum: rowNum, Fields: fields}); err != nil {
+			return err
+		}
 	}
-	return records, rows.Err()
+	return rows.Err()
 }

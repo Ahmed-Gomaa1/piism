@@ -101,18 +101,83 @@ func TestRemoteS3SigV4GCSAzureAndErrors(t *testing.T) {
 }
 
 func TestPostgresSecurityHelpers(t *testing.T) {
-	safe, err := enforceReadOnlyPostgresURI("postgres://user:pass@localhost:5432/prod?sslmode=disable")
+	// Attempting to pass default_transaction_read_only=off in URI must be stripped (PgBouncer-safe
+	// read-only enforcement happens server-side via BeginTx(&sql.TxOptions{ReadOnly: true})).
+	safe, err := enforceReadOnlyPostgresURI("postgres://user:pass@localhost:5432/prod?sslmode=disable&default_transaction_read_only=off")
 	if err != nil {
 		t.Fatalf("enforceReadOnly failed: %v", err)
 	}
-	if !strings.Contains(safe, "default_transaction_read_only=on") {
-		t.Errorf("expected read-only transaction enforcement, got %q", safe)
+	if strings.Contains(safe, "default_transaction_read_only=off") {
+		t.Errorf("expected read-only bypass param to be stripped, got %q", safe)
+	}
+
+	// SanitizeURI must redact embedded passwords and presigned/SAS query tokens.
+	sanPG := SanitizeURI("postgres://ro_user:SuperSecretPass!@db.bank.eg:5432/core?sslmode=require")
+	if strings.Contains(sanPG, "SuperSecretPass!") || strings.Contains(sanPG, "sslmode") {
+		t.Errorf("SanitizeURI leaked credentials or query: %q", sanPG)
+	}
+	sanHTTP := SanitizeURI("https://bucket.s3.amazonaws.com/dt=2026-01-01/data.parquet?X-Amz-Signature=deadbeef&X-Amz-Credential=AKIA")
+	if strings.Contains(sanHTTP, "deadbeef") || strings.Contains(sanHTTP, "AKIA") {
+		t.Errorf("SanitizeURI leaked presigned query tokens: %q", sanHTTP)
 	}
 
 	// SQL injection attempt inside table name must be safely double-quoted
 	quoted := QuotePGIdentifier(`public.users"; DROP TABLE users; --`)
 	if quoted != `"public"."users""; DROP TABLE users; --"` {
 		t.Errorf("unexpected quoted identifier: %q", quoted)
+	}
+}
+
+func TestAWSSigV4EncodesHivePartitionEquals(t *testing.T) {
+	t.Setenv("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
+	t.Setenv("AWS_REGION", "eu-west-1")
+	t.Setenv("AWS_ENDPOINT_URL", "")
+
+	req, key, err := buildRemoteRequest(context.Background(), http.MethodGet, "s3://lakehouse/events/dt=2026-01-01/part=0/data.parquet")
+	if err != nil {
+		t.Fatalf("buildRemoteRequest failed: %v", err)
+	}
+	if key != "events/dt=2026-01-01/part=0/data.parquet" {
+		t.Fatalf("unexpected logical key: %q", key)
+	}
+	if !strings.Contains(req.URL.RawPath+req.URL.EscapedPath(), "dt%3D2026-01-01") {
+		t.Errorf("expected '=' to be RFC 3986 encoded as %%3D in S3 URL, got %s", req.URL.String())
+	}
+	if got := awsURIEncode("/events/dt=2026-01-01/part=0/file+1.parquet", false); got != "/events/dt%3D2026-01-01/part%3D0/file%2B1.parquet" {
+		t.Errorf("awsURIEncode mismatch: got %q", got)
+	}
+}
+
+func TestPresignedParquetFallbackWhenHEADReturns403(t *testing.T) {
+	payload := bytes.Repeat([]byte("PAR1testpayload"), 100)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			// Mimic S3/GCS presigned GET URL that rejects HEAD with 403 Forbidden.
+			http.Error(w, "SignatureDoesNotMatch", http.StatusForbidden)
+			return
+		}
+		if r.Header.Get("Range") == "bytes=0-0" {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-0/%d", len(payload)))
+			w.Header().Set("ETag", `"etag-presigned"`)
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(payload[:1])
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	rr, size, _, err := OpenRemoteReaderAt(context.Background(), srv.URL+"/staging/users.parquet?X-Amz-Signature=secret123")
+	if err != nil {
+		t.Fatalf("expected presigned GET Range probe to succeed after HEAD 403, got: %v", err)
+	}
+	if size != int64(len(payload)) {
+		t.Errorf("expected size=%d, got %d", len(payload), size)
+	}
+	if rr.fallback != nil {
+		t.Errorf("expected streaming Range reader (not full fallback) when Range probe returns 206")
 	}
 }
 
@@ -192,13 +257,25 @@ func handleMockPGConn(c net.Conn) {
 			return
 		case 'Q': // Simple Query
 			q := strings.TrimRight(string(body), "\x00")
-			if strings.Contains(strings.ToUpper(q), "SELECT * FROM") {
+			upperQ := strings.ToUpper(strings.TrimSpace(q))
+			switch {
+			case strings.HasPrefix(upperQ, "BEGIN"):
+				writePGMsg(c, 'C', []byte("BEGIN\x00"))
+				writePGMsg(c, 'Z', []byte{'T'})
+			case strings.HasPrefix(upperQ, "ROLLBACK"):
+				writePGMsg(c, 'C', []byte("ROLLBACK\x00"))
+				writePGMsg(c, 'Z', []byte{'I'})
+			case strings.HasPrefix(upperQ, "COMMIT"):
+				writePGMsg(c, 'C', []byte("COMMIT\x00"))
+				writePGMsg(c, 'Z', []byte{'I'})
+			case strings.Contains(upperQ, "SELECT * FROM"):
 				sendMockCustomersResult(c)
-			} else {
+				writePGMsg(c, 'Z', []byte{'T'})
+			default:
 				// Empty query / Ping
 				writePGMsg(c, 'I', nil)
+				writePGMsg(c, 'Z', []byte{'I'})
 			}
-			writePGMsg(c, 'Z', []byte{'I'})
 		}
 	}
 }

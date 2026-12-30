@@ -32,13 +32,16 @@ func isBinaryNonTextParquetType(typ parquet.Type) bool {
 		return true
 	}
 	if typ.Kind() == parquet.ByteArray {
-		if lt := typ.LogicalType(); lt != nil && lt.Value != nil {
-			switch lt.Value.(type) {
-			case *format.StringType, *format.JsonType, *format.EnumType:
-				return false
-			default:
-				return true
-			}
+		lt := typ.LogicalType()
+		if lt == nil || lt.Value == nil {
+			// Untyped raw BYTE_ARRAY (binary blobs, images, protobuf, hashes) — skip text scanning.
+			return true
+		}
+		switch lt.Value.(type) {
+		case *format.StringType, *format.JsonType, *format.EnumType:
+			return false
+		default:
+			return true
 		}
 	}
 	return false

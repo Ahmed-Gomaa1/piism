@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"path/filepath"
 
 	"github.com/Ahmed-Gomaa1/piism/internal/detector"
 	"github.com/Ahmed-Gomaa1/piism/internal/engine"
@@ -80,9 +81,13 @@ func WriteSARIF(w io.Writer, version string, rules []detector.Rule, rep engine.R
 
 	results := make([]sarifResult, 0, len(rep.Matches))
 	for _, m := range rep.Matches {
-		level := "warning"
-		if m.Confidence == "high" {
-			level = "error"
+		level := "note"
+		if m.Failing {
+			if m.Confidence == "high" {
+				level = "error"
+			} else {
+				level = "warning"
+			}
 		}
 		line := m.Row
 		if line < 1 {
@@ -97,7 +102,7 @@ func WriteSARIF(w io.Writer, version string, rules []detector.Rule, rep engine.R
 			Locations: []sarifLocation{
 				{
 					PhysicalLocation: sarifPhysicalLocation{
-						ArtifactLocation: sarifArtifactLocation{URI: m.File},
+						ArtifactLocation: sarifArtifactLocation{URI: filepath.ToSlash(m.File)},
 						Region:           sarifRegion{StartLine: line},
 					},
 				},

@@ -13,16 +13,16 @@ import (
 // so masking 1M+ rows flushes row groups incrementally instead of buffering the entire file.
 const defaultParquetMaxRowsPerRowGroup = 50_000
 
-// isTextParquetColumn returns true only for Parquet ByteArray leaf columns that represent text
-// (UTF8/String, JSON, Enum, or untyped ByteArray). FixedLenByteArray and binary logical types
-// such as DECIMAL, UUID, BSON, or GEOMETRY are never regex-scanned or modified.
+// isTextParquetColumn returns true ONLY for Parquet ByteArray leaf columns that explicitly carry
+// a text logical type (UTF8/String, JSON, or Enum). Untyped raw BYTE_ARRAY (images, protobuf,
+// hashes), FixedLenByteArray, DECIMAL, UUID, BSON, and GEOMETRY are never modified.
 func isTextParquetColumn(typ parquet.Type) bool {
 	if typ == nil || typ.Kind() != parquet.ByteArray {
 		return false
 	}
 	lt := typ.LogicalType()
 	if lt == nil || lt.Value == nil {
-		return true
+		return false
 	}
 	switch lt.Value.(type) {
 	case *format.StringType, *format.JsonType, *format.EnumType:
@@ -57,7 +57,17 @@ func (m *Masker) MaskParquet(ra io.ReaderAt, size int64, w io.Writer) (Stats, er
 		}
 	}
 
-	pw := parquet.NewWriter(w, schema, parquet.MaxRowsPerRowGroup(defaultParquetMaxRowsPerRowGroup))
+	writerOpts := []parquet.WriterOption{
+		schema,
+		parquet.MaxRowsPerRowGroup(defaultParquetMaxRowsPerRowGroup),
+		parquet.Compression(&parquet.Snappy),
+	}
+	if md := pf.Metadata(); md != nil {
+		for _, kv := range md.KeyValueMetadata {
+			writerOpts = append(writerOpts, parquet.KeyValueMetadata(kv.Key, kv.Value))
+		}
+	}
+	pw := parquet.NewWriter(w, writerOpts...)
 	buf := make([]parquet.Row, 256)
 
 	for _, rg := range pf.RowGroups() {

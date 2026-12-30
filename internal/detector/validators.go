@@ -365,44 +365,157 @@ func IsValidUSSSN(raw string) bool {
 	if group == 0 || serial == 0 {
 		return false
 	}
-	// Reject well-known advertising/dummy SSNs (e.g. 123-45-6789)
-	if raw == "123-45-6789" {
+	// Reject well-known advertising/dummy SSNs (e.g. 123-45-6789, Woolworth wallet ad 219-09-9999, SSA test 078-05-1120).
+	switch raw {
+	case "123-45-6789", "219-09-9999", "078-05-1120", "987-65-4320":
 		return false
 	}
 	return true
 }
 
+// IsValidPhoneNumber verifies matched phone candidates (E.164, 00-prefix, and Egyptian mobile),
+// rejecting obvious dummy/sequential numbers while accepting realistic MENA/EU/US phones.
+func IsValidPhoneNumber(raw string) bool {
+	var digits [20]byte
+	n := 0
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c >= '0' && c <= '9' {
+			if n >= len(digits) {
+				return false
+			}
+			digits[n] = c
+			n++
+		}
+	}
+	if n < 10 || n > 16 {
+		return false
+	}
+	s := string(digits[:n])
+	// Reject exact sequential dummy string "01234567890" / "0123456789".
+	if s == "01234567890" || s == "0123456789" {
+		return false
+	}
+	// Reject numbers whose trailing 8 subscriber digits are all identical (e.g. 01000000000, +201111111111).
+	tail := s[n-8:]
+	allSame := true
+	for i := 1; i < len(tail); i++ {
+		if tail[i] != tail[0] {
+			allSame = false
+			break
+		}
+	}
+	return !allSame
+}
+
 // swiftCountries holds valid ISO 3166-1 alpha-2 country codes used in SWIFT/BIC codes.
 var swiftCountries = map[string]bool{
 	"EG": true, "SA": true, "AE": true, "KW": true, "QA": true, "BH": true, "JO": true, "LB": true,
+	"MA": true, "TN": true, "OM": true,
 	"DE": true, "GB": true, "FR": true, "NL": true, "ES": true, "IT": true, "CH": true, "IE": true,
 	"BE": true, "AT": true, "SE": true, "PL": true, "PT": true, "LU": true, "DK": true, "NO": true,
-	"FI": true, "US": true, "CA": true, "SG": true, "HK": true, "JP": true, "AU": true,
+	"FI": true, "US": true, "CA": true, "SG": true, "HK": true, "JP": true, "AU": true, "TR": true,
+	"CN": true, "IN": true, "BR": true,
 }
 
-// IsValidSWIFTBIC validates an 8- or 11-character ISO 9362 SWIFT/BIC banking code.
-// To prevent false positives on plain English words, 8-char codes require a digit in the location
-// code, while 11-char codes require a valid branch suffix (e.g. XXX or alphanumeric branch).
+// swiftAllAlphaHubs maps valid Country+Location (positions 4..7) financial center suffixes for
+// 8-character all-alphabetic SWIFT/BIC codes (e.g. NBEGEGCX, CIBEEGCX, RJHISARI, EBILAEAD, QNBAQAQA, DEUTDEFF).
+// Matching known financial hub codes avoids false positives on ordinary 8-letter English words.
+var swiftAllAlphaHubs = map[string]bool{
+	// Egypt & MENA / GCC
+	"EGCX": true, "EGCA": true, "EGAL": true, // Cairo, Alexandria (NBEGEGCX, CIBEEGCX, BMISEGCX, ARABEGCA)
+	"SARI": true, "SAJE": true, "SAKH": true, // Riyadh, Jeddah, Khobar (RJHISARI, NCBKSAJE, SABBSAJE)
+	"AEAD": true, "AEAA": true, "AEDX": true, "AEDB": true, // Abu Dhabi, Dubai (EBILAEAD, NBADAEAA, ADIBAEAD)
+	"QAQA": true, "QADO": true, // Doha (QNBAQAQA)
+	"KWKW": true, // Kuwait (NBOKKWKW)
+	"BHBM": true, // Manama (BBKUBHBM)
+	"OMRU": true, // Muscat/Ruwi (BMUSOMRU)
+	"JOAM": true, "JOAX": true, // Amman (ARABJOAX)
+	"LBBE": true, "LBBX": true, // Beirut
+	"MAMC": true, "TNTT": true, // Casablanca, Tunis
+	// Europe, UK, US & Global Financial Centers
+	"DEFF": true, "DEMM": true, "DEBB": true, "DEHH": true, "DEDD": true, // Frankfurt, Munich, Berlin, Hamburg, Dusseldorf
+	"FRPP": true, "FRLY": true, // Paris, Lyon (BNPAFRPP, SOGEFRPP)
+	"CHZH": true, "CHZZ": true, "CHGG": true, "CHBB": true, // Zurich, Geneva, Basel (UBSWCHZH, CRESCHZZ)
+	"ESMM": true, "ESBB": true, // Madrid, Barcelona (BBVAESMM, BSCHESMM)
+	"ITMM": true, "ITRR": true, // Milan, Rome (BCITITMM, UNCRITMM)
+	"GBLO": true, "GBLL": true, // London all-alpha
+	"BEBB": true, "ATWW": true, "LULL": true, "PTPL": true, "IE2D": true,
+	"DKCC": true, "DKHH": true, "SESS": true, "NOKK": true, "FIHH": true, "PLPW": true,
+	"JPJT": true, "SGSS": true, "SGSG": true, "HKHH": true, "CNBJ": true, "CNSH": true,
+	"AUSY": true, "CATT": true, "CAMM": true, "TRIS": true, "INBB": true, "BRRJ": true, "BRSP": true,
+}
+
+// swiftNonBankPrefixes rejects common English/technical 4-letter prefixes that collide with
+// country + digit patterns (e.g. PRODUS20, TESTDE21, PROCESS2026, ADDRESS2026).
+var swiftNonBankPrefixes = map[string]bool{
+	"TEST": true, "PROD": true, "STAG": true, "DEMO": true, "FAKE": true, "MOCK": true, "TEMP": true,
+	"NULL": true, "NONE": true, "VOID": true, "USER": true, "AUTH": true, "DATA": true, "FILE": true,
+	"PATH": true, "HTTP": true, "JSON": true, "YAML": true, "HTML": true, "TEXT": true, "CODE": true,
+	"RULE": true, "TYPE": true, "NAME": true, "DATE": true, "TIME": true, "YEAR": true, "HOST": true,
+	"PORT": true, "PASS": true, "FAIL": true, "WARN": true, "INFO": true, "LOGS": true, "TASK": true,
+	"JOBS": true, "WORK": true, "NODE": true, "EDGE": true, "SYNC": true, "MAIN": true, "BASE": true,
+	"CORE": true, "UNIT": true, "SPEC": true, "FUNC": true, "PROC": true, "ADDR": true, "SUCC": true,
+	"REQU": true, "ITEM": true, "LIST": true, "ROWS": true, "COLS": true, "KEYS": true, "HASH": true,
+	"SALT": true, "MASK": true, "SCAN": true, "LOAD": true, "SAVE": true, "READ": true, "EDIT": true,
+	"DROP": true, "JOIN": true, "SORT": true, "FIND": true, "SHOW": true, "HELP": true, "EXIT": true,
+	"INIT": true, "PING": true, "OPEN": true, "STOP": true, "WAIT": true, "SEND": true, "RECV": true,
+	"CALL": true, "PUSH": true, "PULL": true, "FORK": true, "DIFF": true, "HEAD": true, "TAIL": true,
+	"ROOT": true, "HOME": true, "DOCS": true, "REPO": true, "APPS": true, "LIBS": true, "BINS": true,
+	"DIST": true, "CONF": true, "VARS": true, "ARGS": true, "OPTS": true, "FLAG": true, "ERRS": true,
+	"BUGS": true, "VERS": true, "RELS": true, "TAGS": true, "DEVS": true, "SERV": true, "CLNT": true,
+	"SYST": true, "STAT": true, "EXEC": true, "VIEW": true, "FORM": true, "PAGE": true, "MENU": true,
+	"CARD": true, "PLAN": true, "TIER": true, "STEP": true, "PART": true, "CASE": true, "MODE": true,
+}
+
+func isUniformASCIICase(s string) bool {
+	hasUpper, hasLower := false, false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			hasUpper = true
+		} else if c >= 'a' && c <= 'z' {
+			hasLower = true
+		}
+		if hasUpper && hasLower {
+			return false
+		}
+	}
+	return hasUpper || hasLower
+}
+
+// IsValidSWIFTBIC validates an 8- or 11-character ISO 9362 SWIFT/BIC banking code (uppercase or lowercase).
+// Accepts real 8-char alphabetic bank BICs (NBEGEGCX, CIBEEGCX, RJHISARI, EBILAEAD, QNBAQAQA, DEUTDEFF)
+// while rejecting non-bank identifiers like PROCESS2026, ADDRESS2026, PRODUS20, and TESTDE21.
 func IsValidSWIFTBIC(raw string) bool {
-	s := strings.ToUpper(strings.TrimSpace(raw))
-	if len(s) != 8 && len(s) != 11 {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) != 8 && len(trimmed) != 11 {
 		return false
 	}
+	// Reject mixed case (e.g. "Address2026" or "Customer123").
+	if !isUniformASCIICase(trimmed) {
+		return false
+	}
+	s := strings.ToUpper(trimmed)
 	// Positions 0..3: bank code (letters only)
 	for i := 0; i < 4; i++ {
 		if s[i] < 'A' || s[i] > 'Z' {
 			return false
 		}
 	}
+	if swiftNonBankPrefixes[s[:4]] {
+		return false
+	}
 	// Positions 4..5: valid ISO country code
 	if !swiftCountries[s[4:6]] {
 		return false
 	}
-	// Positions 6..7: location code (alphanumeric, first char cannot be 0 or 1)
-	if s[6] == '0' || s[6] == '1' {
+	// Positions 6..7: location code (alphanumeric, first char cannot be 0 or 1, second cannot be O)
+	if s[6] == '0' || s[6] == '1' || s[7] == 'O' {
 		return false
 	}
-	hasDigit := false
+	hasLocDigit := false
+	hasBranchDigit := false
 	for i := 6; i < len(s); i++ {
 		c := s[i]
 		isAlpha := c >= 'A' && c <= 'Z'
@@ -411,14 +524,40 @@ func IsValidSWIFTBIC(raw string) bool {
 			return false
 		}
 		if isNum {
-			hasDigit = true
+			if i < 8 {
+				hasLocDigit = true
+			} else {
+				hasBranchDigit = true
+			}
 		}
 	}
+
 	if len(s) == 8 {
-		return hasDigit
+		if hasLocDigit {
+			return true
+		}
+		return swiftAllAlphaHubs[s[4:8]]
 	}
-	// 11-char BIC: accept if it ends with standard primary office "XXX" or contains a digit.
-	return strings.HasSuffix(s, "XXX") || hasDigit
+
+	// 11-char BIC: reject WORD+YYYY identifiers like PROCESS2026, ADDRESS2026, SUCCESS2026, REQUEST2026.
+	if s[6] >= 'A' && s[6] <= 'Z' &&
+		s[7] >= '1' && s[7] <= '2' &&
+		s[8] >= '0' && s[8] <= '9' &&
+		s[9] >= '0' && s[9] <= '9' &&
+		s[10] >= '0' && s[10] <= '9' {
+		if year, err := strconv.Atoi(s[7:11]); err == nil && year >= 1900 && year <= 2099 {
+			return false
+		}
+	}
+
+	// 11-char BIC: accept primary office "XXX", known hub + branch, or alphanumeric location/branch.
+	return strings.HasSuffix(s, "XXX") || hasLocDigit || hasBranchDigit
+}
+
+var dummyDBPasswords = map[string]bool{
+	"password": true, "passwd": true, "pass": true,
+	"changeme": true, "secret": true, "example": true, "your_pass": true, "your_password": true,
+	"dummy": true, "placeholder": true, "xxxx": true, "xxxxx": true, "test": true, "1234": true,
 }
 
 // IsLikelyDBSecretURI checks that a database connection URI contains a real-looking password
@@ -429,7 +568,7 @@ func IsLikelyDBSecretURI(raw string) bool {
 		return false
 	}
 	rest := raw[schemeIdx+3:]
-	atIdx := strings.Index(rest, "@")
+	atIdx := strings.LastIndex(rest, "@")
 	if atIdx < 0 {
 		return false
 	}
@@ -438,21 +577,34 @@ func IsLikelyDBSecretURI(raw string) bool {
 	if colonIdx < 0 {
 		return false
 	}
-	pass := strings.ToLower(creds[colonIdx+1:])
+	pass := strings.TrimSpace(creds[colonIdx+1:])
 	if len(pass) < 3 {
 		return false
 	}
-	for _, dummy := range []string{"password", "passwd", "changeme", "secret", "example", "your_pass", "xxxx", "${"} {
-		if strings.Contains(pass, dummy) {
-			return false
-		}
+	low := strings.ToLower(pass)
+	if dummyDBPasswords[low] {
+		return false
+	}
+	if strings.Contains(pass, "${") || strings.Contains(pass, "{{") || (strings.HasPrefix(pass, "<") && strings.HasSuffix(pass, ">")) {
+		return false
 	}
 	return true
 }
 
 // IsPublicIPv4 returns true only for valid public IPv4 addresses (considered PII under GDPR),
-// skipping private LANs (10.x, 172.16.x, 192.168.x), loopback (127.x), and link-local IPs.
+// skipping private LANs, loopback, link-local, CGNAT (100.64.0.0/10), benchmark (198.18.0.0/15),
+// Class E reserved (>=240.0.0.0), documentation ranges, and leading-zero octets.
 func IsPublicIPv4(raw string) bool {
+	// Reject leading-zero octets (e.g. "01.02.03.04").
+	parts := strings.Split(raw, ".")
+	if len(parts) != 4 {
+		return false
+	}
+	for _, p := range parts {
+		if len(p) > 1 && p[0] == '0' {
+			return false
+		}
+	}
 	ip := net.ParseIP(raw)
 	if ip == nil {
 		return false
@@ -464,14 +616,74 @@ func IsPublicIPv4(raw string) bool {
 	if v4.IsLoopback() || v4.IsPrivate() || v4.IsLinkLocalUnicast() || v4.IsLinkLocalMulticast() || v4.IsMulticast() || v4.IsUnspecified() {
 		return false
 	}
-	// Reject broadcast (255.255.255.255) and RFC 5737 documentation/test ranges (192.0.2.x, 198.51.100.x, 203.0.113.x).
-	if v4[0] == 255 || v4[0] == 0 {
+	// Reject 0.0.0.0/8, Class E reserved (240.0.0.0/4) & broadcast (255.255.255.255).
+	if v4[0] == 0 || v4[0] >= 240 {
 		return false
 	}
+	// Reject RFC 6598 Shared Address Space / CGNAT (100.64.0.0/10, e.g. Tailscale / ISP NAT).
+	if v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127 {
+		return false
+	}
+	// Reject RFC 2544 benchmarking (198.18.0.0/15) and RFC 6890 IETF protocol assignments (192.0.0.0/24).
+	if (v4[0] == 198 && (v4[1] == 18 || v4[1] == 19)) ||
+		(v4[0] == 192 && v4[1] == 0 && v4[2] == 0) {
+		return false
+	}
+	// Reject RFC 5737 documentation/test ranges (192.0.2.x, 198.51.100.x, 203.0.113.x).
 	if (v4[0] == 192 && v4[1] == 0 && v4[2] == 2) ||
 		(v4[0] == 198 && v4[1] == 51 && v4[2] == 100) ||
 		(v4[0] == 203 && v4[1] == 0 && v4[2] == 113) {
 		return false
+	}
+	return true
+}
+
+var versionContextTokens = map[string]bool{
+	"v": true, "ver": true, "version": true, "release": true, "rel": true, "build": true, "rev": true,
+	"oid": true, "mib": true, "rfc": true, "sdk": true, "cli": true, "pkg": true, "tag": true,
+	"apache": true, "httpd": true, "nginx": true, "java": true, "jdk": true, "jre": true, "jvm": true,
+	"python": true, "go": true, "golang": true, "node": true, "nodejs": true, "npm": true, "rust": true,
+	"openssl": true, "postgres": true, "postgresql": true, "mysql": true, "mariadb": true, "redis": true,
+	"mongo": true, "mongodb": true, "chrome": true, "firefox": true, "safari": true, "webkit": true,
+	"linux": true, "kernel": true, "windows": true, "macos": true, "android": true, "ios": true,
+	"docker": true, "alpine": true, "ubuntu": true, "debian": true, "spark": true, "hadoop": true,
+	"parquet": true, "arrow": true, "dbt": true, "airflow": true, "kafka": true, "kubernetes": true,
+}
+
+// IsLikelyPublicIPv4InContext rejects dotted software version strings (e.g. "Apache 2.4.58.1",
+// "Java 17.0.8.1", "v2.4.58.1") and SNMP/ASN.1 OIDs (e.g. "1.3.6.1.4.1") while keeping real IPs.
+func IsLikelyPublicIPv4InContext(text string, start, end int, match string) bool {
+	// Reject part of a longer dotted chain (OID like 1.3.6.1.4.1 or 5-part version).
+	if start > 0 && text[start-1] == '.' {
+		return false
+	}
+	if end < len(text) && text[end] == '.' {
+		return false
+	}
+	// Reject "v1.2.3.4" / "V2.4.58.1".
+	if start > 0 && (text[start-1] == 'v' || text[start-1] == 'V') {
+		if start == 1 || !unicode.IsLetter(rune(text[start-2])) {
+			return false
+		}
+	}
+	// Reject known ASN.1 OID prefix 1.3.6.1.
+	if match == "1.3.6.1" {
+		return false
+	}
+	// Inspect the immediately preceding word token for software/version labels.
+	i := start - 1
+	for i >= 0 && (text[i] == ' ' || text[i] == '\t' || text[i] == '/' || text[i] == '=' || text[i] == ':' || text[i] == '-') {
+		i--
+	}
+	wordEnd := i + 1
+	for i >= 0 && ((text[i] >= 'a' && text[i] <= 'z') || (text[i] >= 'A' && text[i] <= 'Z')) {
+		i--
+	}
+	if wordEnd > i+1 {
+		prevWord := strings.ToLower(text[i+1 : wordEnd])
+		if versionContextTokens[prevWord] {
+			return false
+		}
 	}
 	return true
 }

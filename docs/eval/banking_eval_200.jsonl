@@ -11,7 +11,7 @@
 {"id": "POS-011", "scope": "structured", "category": "card", "expected_leak": true, "expected_rule": "PII001", "text": "بطاقة دفع ٥٠٧٨-٠٣١١-٢٢٣٣-٠٠٠٥ settled"}
 {"id": "POS-012", "scope": "structured", "category": "card", "expected_leak": true, "expected_rule": "PII001", "text": "بطاقة دفع ٩٦٨٢٠١٩٩٨٨٧٧٠٠٠٠ settled"}
 {"id": "POS-013", "scope": "structured", "category": "iban", "expected_leak": true, "expected_rule": "PII002", "text": "Wire beneficiary IBAN EG380019000500000000263180002 ref OK"}
-{"id": "POS-014", "scope": "structured", "category": "iban", "expected_leak": true, "expected_rule": "PII002", "text": "Wire beneficiary IBAN EG38 0019 0005 0000 0000 2631 8000 2 ref OK"}
+{"id": "POS-014", "scope": "structured", "category": "iban", "expected_leak": true, "expected_rule": "PII002", "text": "Wire beneficiary IBAN eg380019000500000000263180002 ref OK"}
 {"id": "POS-015", "scope": "structured", "category": "iban", "expected_leak": true, "expected_rule": "PII002", "text": "Wire beneficiary IBAN SA0380000000608010167519 ref OK"}
 {"id": "POS-016", "scope": "structured", "category": "iban", "expected_leak": true, "expected_rule": "PII002", "text": "Wire beneficiary IBAN AE070331234567890123456 ref OK"}
 {"id": "POS-017", "scope": "structured", "category": "iban", "expected_leak": true, "expected_rule": "PII002", "text": "Wire beneficiary IBAN KW81CBKU0000000000001234560101 ref OK"}
@@ -33,9 +33,9 @@
 {"id": "POS-033", "scope": "structured", "category": "egyptian_nid_arabic", "expected_leak": true, "expected_rule": "PII004", "text": "تم توثيق الرقم القومي ٢٩٩٠٣١٥٢٦٠٧٧٨٨ بنجاح"}
 {"id": "POS-034", "scope": "structured", "category": "egyptian_nid_arabic", "expected_leak": true, "expected_rule": "PII004", "text": "تم توثيق الرقم القومي ٣٠٠٠١٠١٨٨٠١٢٣٤ بنجاح"}
 {"id": "POS-035", "scope": "structured", "category": "phone", "expected_leak": true, "expected_rule": "PII005", "text": "OTP SMS delivered to 01012345678"}
-{"id": "POS-036", "scope": "structured", "category": "phone", "expected_leak": true, "expected_rule": "PII005", "text": "OTP SMS delivered to 011-2345-6789"}
-{"id": "POS-037", "scope": "structured", "category": "phone", "expected_leak": true, "expected_rule": "PII005", "text": "OTP SMS delivered to 012 9876 5432"}
-{"id": "POS-038", "scope": "structured", "category": "phone", "expected_leak": true, "expected_rule": "PII005", "text": "OTP SMS delivered to 01555667788"}
+{"id": "POS-036", "scope": "structured", "category": "phone", "expected_leak": true, "expected_rule": "PII005", "text": "OTP SMS delivered to 0100-123-4567"}
+{"id": "POS-037", "scope": "structured", "category": "phone", "expected_leak": true, "expected_rule": "PII005", "text": "OTP SMS delivered to 0020 10-1234-5678"}
+{"id": "POS-038", "scope": "structured", "category": "phone", "expected_leak": true, "expected_rule": "PII005", "text": "OTP SMS delivered to +20 (0)10 1234 5678"}
 {"id": "POS-039", "scope": "structured", "category": "phone", "expected_leak": true, "expected_rule": "PII005", "text": "OTP SMS delivered to +20 10-1234-5678"}
 {"id": "POS-040", "scope": "structured", "category": "phone", "expected_leak": true, "expected_rule": "PII005", "text": "OTP SMS delivered to +966 50 123 4567"}
 {"id": "POS-041", "scope": "structured", "category": "phone", "expected_leak": true, "expected_rule": "PII005", "text": "OTP SMS delivered to +971 50 987 6543"}
@@ -55,23 +55,23 @@
 {"id": "POS-055", "scope": "structured", "category": "email", "expected_leak": true, "expected_rule": "PII003", "text": "Customer statement emailed to aml.officer@adcb.ae"}
 {"id": "POS-056", "scope": "structured", "category": "email", "expected_leak": true, "expected_rule": "PII003", "text": "Customer statement emailed to fatma.nour@qnb.com.eg"}
 {"id": "POS-057", "scope": "structured", "category": "uk_nino", "expected_leak": true, "expected_rule": "PII009", "text": "HMRC filing NINO AB 12 34 56 C"}
-{"id": "POS-058", "scope": "structured", "category": "uk_nino", "expected_leak": true, "expected_rule": "PII009", "text": "HMRC filing NINO PB123456A"}
+{"id": "POS-058", "scope": "structured", "category": "uk_nino", "expected_leak": true, "expected_rule": "PII009", "text": "HMRC filing NINO pb123456a"}
 {"id": "POS-059", "scope": "structured", "category": "uk_nino", "expected_leak": true, "expected_rule": "PII009", "text": "HMRC filing NINO JX 98 76 54 B"}
 {"id": "POS-060", "scope": "structured", "category": "uk_nino", "expected_leak": true, "expected_rule": "PII009", "text": "HMRC filing NINO CE456789D"}
 {"id": "POS-061", "scope": "structured", "category": "uk_nino", "expected_leak": true, "expected_rule": "PII009", "text": "HMRC filing NINO KC 11 22 33 A"}
 {"id": "POS-062", "scope": "structured", "category": "uk_nino", "expected_leak": true, "expected_rule": "PII009", "text": "HMRC filing NINO MN654321B"}
 {"id": "POS-063", "scope": "structured", "category": "us_ssn", "expected_leak": true, "expected_rule": "PII010", "text": "FATCA W-9 TIN 412-88-3921"}
-{"id": "POS-064", "scope": "structured", "category": "us_ssn", "expected_leak": true, "expected_rule": "PII010", "text": "FATCA W-9 TIN 219-09-9999"}
+{"id": "POS-064", "scope": "structured", "category": "us_ssn", "expected_leak": true, "expected_rule": "PII010", "text": "FATCA W-9 TIN 419-09-8842"}
 {"id": "POS-065", "scope": "structured", "category": "us_ssn", "expected_leak": true, "expected_rule": "PII010", "text": "FATCA W-9 TIN 512-34-8765"}
 {"id": "POS-066", "scope": "structured", "category": "us_ssn", "expected_leak": true, "expected_rule": "PII010", "text": "FATCA W-9 TIN 309-44-1122"}
 {"id": "POS-067", "scope": "structured", "category": "us_ssn", "expected_leak": true, "expected_rule": "PII010", "text": "FATCA W-9 TIN 610-77-4321"}
 {"id": "POS-068", "scope": "structured", "category": "us_ssn", "expected_leak": true, "expected_rule": "PII010", "text": "FATCA W-9 TIN 722-19-8801"}
-{"id": "POS-069", "scope": "structured", "category": "swift_bic", "expected_leak": true, "expected_rule": "PII011", "text": "MT103 correspondent BIC NBEGEGCXXXX"}
-{"id": "POS-070", "scope": "structured", "category": "swift_bic", "expected_leak": true, "expected_rule": "PII011", "text": "MT103 correspondent BIC CIBEEGCXXXX"}
-{"id": "POS-071", "scope": "structured", "category": "swift_bic", "expected_leak": true, "expected_rule": "PII011", "text": "MT103 correspondent BIC DEUTDEFF500"}
-{"id": "POS-072", "scope": "structured", "category": "swift_bic", "expected_leak": true, "expected_rule": "PII011", "text": "MT103 correspondent BIC CHASUS33"}
-{"id": "POS-073", "scope": "structured", "category": "swift_bic", "expected_leak": true, "expected_rule": "PII011", "text": "MT103 correspondent BIC BARCGB22"}
-{"id": "POS-074", "scope": "structured", "category": "swift_bic", "expected_leak": true, "expected_rule": "PII011", "text": "MT103 correspondent BIC RJHISARIXXX"}
+{"id": "POS-069", "scope": "structured", "category": "swift_bic", "expected_leak": true, "expected_rule": "PII011", "text": "MT103 correspondent BIC NBEGEGCX"}
+{"id": "POS-070", "scope": "structured", "category": "swift_bic", "expected_leak": true, "expected_rule": "PII011", "text": "MT103 correspondent BIC CIBEEGCX"}
+{"id": "POS-071", "scope": "structured", "category": "swift_bic", "expected_leak": true, "expected_rule": "PII011", "text": "MT103 correspondent BIC DEUTDEFF"}
+{"id": "POS-072", "scope": "structured", "category": "swift_bic", "expected_leak": true, "expected_rule": "PII011", "text": "MT103 correspondent BIC RJHISARI"}
+{"id": "POS-073", "scope": "structured", "category": "swift_bic", "expected_leak": true, "expected_rule": "PII011", "text": "MT103 correspondent BIC EBILAEAD"}
+{"id": "POS-074", "scope": "structured", "category": "swift_bic", "expected_leak": true, "expected_rule": "PII011", "text": "MT103 correspondent BIC qnbaqaqa"}
 {"id": "POS-075", "scope": "structured", "category": "secret", "expected_leak": true, "expected_rule": "PII006", "text": "AWS_ACCESS_KEY_ID=AKIA9F4K2M8P7Q3X5W2Z"}
 {"id": "POS-076", "scope": "structured", "category": "secret", "expected_leak": true, "expected_rule": "PII006", "text": "temp cred ASIA7H2J9K4L6M8N3P5Q"}
 {"id": "POS-077", "scope": "structured", "category": "secret", "expected_leak": true, "expected_rule": "PII007", "text": "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"}
@@ -79,9 +79,9 @@
 {"id": "POS-079", "scope": "structured", "category": "secret", "expected_leak": true, "expected_rule": "PII008", "text": "token=ghp_9fK2mQp8xL4vN7wR3zT6AbCdEf1234567890"}
 {"id": "POS-080", "scope": "structured", "category": "secret", "expected_leak": true, "expected_rule": "PII008", "text": "gcp=AIzaSyD4k9M2pQ7xL5vN8wR3zT6AbCdEfGhIjKl"}
 {"id": "POS-081", "scope": "structured", "category": "secret", "expected_leak": true, "expected_rule": "PII012", "text": "-----BEGIN RSA PRIVATE KEY-----"}
-{"id": "POS-082", "scope": "structured", "category": "secret", "expected_leak": true, "expected_rule": "PII012", "text": "-----BEGIN OPENSSH PRIVATE KEY-----"}
-{"id": "POS-083", "scope": "structured", "category": "secret", "expected_leak": true, "expected_rule": "PII013", "text": "postgres://etl_ro:S3cur3BankPass99@db.core.bank.eg:5432/aml"}
-{"id": "POS-084", "scope": "structured", "category": "secret", "expected_leak": true, "expected_rule": "PII013", "text": "redis://default:Tr3asuryR3dis88@cache.prod.bank.sa:6379/0"}
+{"id": "POS-082", "scope": "structured", "category": "secret", "expected_leak": true, "expected_rule": "PII012", "text": "-----BEGIN ENCRYPTED PRIVATE KEY-----"}
+{"id": "POS-083", "scope": "structured", "category": "secret", "expected_leak": true, "expected_rule": "PII013", "text": "postgres://etl_ro:ProdSecretBank99@db.core.bank.eg:5432/aml"}
+{"id": "POS-084", "scope": "structured", "category": "secret", "expected_leak": true, "expected_rule": "PII013", "text": "redis://:Tr3asuryR3dis88@cache.prod.bank.sa:6379/0"}
 {"id": "POS-085", "scope": "structured", "category": "public_ip", "expected_leak": true, "expected_rule": "PII014", "text": "Login audit source_ip=185.199.108.153 status=OK"}
 {"id": "POS-086", "scope": "structured", "category": "public_ip", "expected_leak": true, "expected_rule": "PII014", "text": "Login audit source_ip=41.33.128.44 status=OK"}
 {"id": "POS-087", "scope": "structured", "category": "public_ip", "expected_leak": true, "expected_rule": "PII014", "text": "Login audit source_ip=197.55.12.90 status=OK"}
@@ -98,21 +98,21 @@
 {"id": "POS-098", "scope": "out_of_scope_ner", "category": "unstructured_name_address", "expected_leak": true, "expected_rule": "NER_REQUIRED", "text": "KYC review for David Robert Miller living at 742 Evergreen Terrace"}
 {"id": "POS-099", "scope": "out_of_scope_ner", "category": "unstructured_name_address", "expected_leak": true, "expected_rule": "NER_REQUIRED", "text": "توكيل رسمي باسم منى طارق السيد، المهندسين الجيزة"}
 {"id": "POS-100", "scope": "out_of_scope_ner", "category": "unstructured_name_address", "expected_leak": true, "expected_rule": "NER_REQUIRED", "text": "Joint account owner Carlos Mendoza, Gran Via 45, Madrid"}
-{"id": "NEG-001", "scope": "structured", "category": "numeric_ref", "expected_leak": false, "expected_rule": "", "text": "SWIFT Ref 8800112233445500 settled batch #0"}
-{"id": "NEG-002", "scope": "structured", "category": "numeric_ref", "expected_leak": false, "expected_rule": "", "text": "SWIFT Ref 8800112233445501 settled batch #1"}
-{"id": "NEG-003", "scope": "structured", "category": "numeric_ref", "expected_leak": false, "expected_rule": "", "text": "SWIFT Ref 8800112233445502 settled batch #2"}
-{"id": "NEG-004", "scope": "structured", "category": "numeric_ref", "expected_leak": false, "expected_rule": "", "text": "SWIFT Ref 8800112233445503 settled batch #3"}
-{"id": "NEG-005", "scope": "structured", "category": "numeric_ref", "expected_leak": false, "expected_rule": "", "text": "SWIFT Ref 8800112233445504 settled batch #4"}
-{"id": "NEG-006", "scope": "structured", "category": "numeric_ref", "expected_leak": false, "expected_rule": "", "text": "SWIFT Ref 8800112233445505 settled batch #5"}
-{"id": "NEG-007", "scope": "structured", "category": "numeric_ref", "expected_leak": false, "expected_rule": "", "text": "SWIFT Ref 8800112233445506 settled batch #6"}
-{"id": "NEG-008", "scope": "structured", "category": "numeric_ref", "expected_leak": false, "expected_rule": "", "text": "SWIFT Ref 8800112233445507 settled batch #7"}
-{"id": "NEG-009", "scope": "structured", "category": "numeric_ref", "expected_leak": false, "expected_rule": "", "text": "SWIFT Ref 8800112233445508 settled batch #8"}
-{"id": "NEG-010", "scope": "structured", "category": "numeric_ref", "expected_leak": false, "expected_rule": "", "text": "SWIFT Ref 8800112233445509 settled batch #9"}
-{"id": "NEG-011", "scope": "structured", "category": "numeric_ref_arabic", "expected_leak": false, "expected_rule": "", "text": "رقم المرجع البنكي ٧٧٠٠١١٢٢٣٣٤٤٦٦٠٠ مكتمل بقيمة ١٥٠٠٠ جنيه"}
-{"id": "NEG-012", "scope": "structured", "category": "numeric_ref_arabic", "expected_leak": false, "expected_rule": "", "text": "رقم المرجع البنكي ٧٧٠٠١١٢٢٣٣٤٤٦٦٠١ مكتمل بقيمة ١٥٢٥٠ جنيه"}
-{"id": "NEG-013", "scope": "structured", "category": "numeric_ref_arabic", "expected_leak": false, "expected_rule": "", "text": "رقم المرجع البنكي ٧٧٠٠١١٢٢٣٣٤٤٦٦٠٢ مكتمل بقيمة ١٥٥٠٠ جنيه"}
-{"id": "NEG-014", "scope": "structured", "category": "numeric_ref_arabic", "expected_leak": false, "expected_rule": "", "text": "رقم المرجع البنكي ٧٧٠٠١١٢٢٣٣٤٤٦٦٠٣ مكتمل بقيمة ١٥٧٥٠ جنيه"}
-{"id": "NEG-015", "scope": "structured", "category": "numeric_ref_arabic", "expected_leak": false, "expected_rule": "", "text": "رقم المرجع البنكي ٧٧٠٠١١٢٢٣٣٤٤٦٦٠٤ مكتمل بقيمة ١٦٠٠٠ جنيه"}
+{"id": "NEG-001", "scope": "structured", "category": "adversarial_swift", "expected_leak": false, "expected_rule": "", "text": "Batch job PROCESS2026 completed cleanly"}
+{"id": "NEG-002", "scope": "structured", "category": "adversarial_swift", "expected_leak": false, "expected_rule": "", "text": "Form field ADDRESS2026 validated"}
+{"id": "NEG-003", "scope": "structured", "category": "adversarial_swift", "expected_leak": false, "expected_rule": "", "text": "Deployment SUCCESS2026 tagged"}
+{"id": "NEG-004", "scope": "structured", "category": "adversarial_swift", "expected_leak": false, "expected_rule": "", "text": "Ticket REQUEST2026 closed"}
+{"id": "NEG-005", "scope": "structured", "category": "adversarial_swift", "expected_leak": false, "expected_rule": "", "text": "Cluster node PRODUS20 healthy"}
+{"id": "NEG-006", "scope": "structured", "category": "adversarial_swift", "expected_leak": false, "expected_rule": "", "text": "Runner env TESTDE21 ready"}
+{"id": "NEG-007", "scope": "structured", "category": "adversarial_ip_version", "expected_leak": false, "expected_rule": "", "text": "Server banner Apache 2.4.58.1 active"}
+{"id": "NEG-008", "scope": "structured", "category": "adversarial_ip_version", "expected_leak": false, "expected_rule": "", "text": "Runtime Java 17.0.8.1 LTS"}
+{"id": "NEG-009", "scope": "structured", "category": "adversarial_ip_version", "expected_leak": false, "expected_rule": "", "text": "SNMP OID 1.3.6.1.4.1 enterprise"}
+{"id": "NEG-010", "scope": "structured", "category": "adversarial_ip_reserved", "expected_leak": false, "expected_rule": "", "text": "Tailscale CGNAT peer 100.64.1.5 connected"}
+{"id": "NEG-011", "scope": "structured", "category": "adversarial_ip_reserved", "expected_leak": false, "expected_rule": "", "text": "RFC 2544 bench subnet 198.18.0.1"}
+{"id": "NEG-012", "scope": "structured", "category": "adversarial_ip_reserved", "expected_leak": false, "expected_rule": "", "text": "Reserved Class E 240.0.0.1"}
+{"id": "NEG-013", "scope": "structured", "category": "adversarial_phone_email", "expected_leak": false, "expected_rule": "", "text": "Clone repo git@github.com:org/repo.git"}
+{"id": "NEG-014", "scope": "structured", "category": "adversarial_phone_email", "expected_leak": false, "expected_rule": "", "text": "Token foo+12345678901 and dummy 01234567890"}
+{"id": "NEG-015", "scope": "structured", "category": "adversarial_ssn", "expected_leak": false, "expected_rule": "", "text": "Woolworth wallet ad dummy SSN 219-09-9999"}
 {"id": "NEG-016", "scope": "structured", "category": "invalid_financial", "expected_leak": false, "expected_rule": "", "text": "Audit log ref 0000-0000-0000-0000 ignored"}
 {"id": "NEG-017", "scope": "structured", "category": "invalid_financial", "expected_leak": false, "expected_rule": "", "text": "Audit log ref 4532-0151-1283-0367 ignored"}
 {"id": "NEG-018", "scope": "structured", "category": "invalid_financial", "expected_leak": false, "expected_rule": "", "text": "Audit log ref 5425 2334 3010 9904 ignored"}
