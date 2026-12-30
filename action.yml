@@ -1,0 +1,177 @@
+name: "piism PII & Secret Scanner"
+description: "Offline-first Go CLI that scans Parquet, CSV, TSV, JSONL, logs, cloud storage, and Postgres for PII & secrets (SARIF + Step Summary)."
+author: "Ahmed-Gomaa1"
+
+branding:
+  icon: "shield"
+  color: "green"
+
+inputs:
+  path:
+    description: "Target file, directory, cloud URI (s3://, gs://, az://), or PostgreSQL URI to scan"
+    required: false
+    default: "."
+  version:
+    description: "piism release tag to download (e.g. v0.9.0 or latest)"
+    required: false
+    default: "v0.9.0"
+  config:
+    description: "Optional path to piism.yaml policy file"
+    required: false
+    default: ""
+  sample:
+    description: "Optional max rows per file/table (--sample N)"
+    required: false
+    default: ""
+  only:
+    description: "Optional comma-separated rule IDs to run (e.g. PII001,PII002)"
+    required: false
+    default: ""
+  exclude:
+    description: "Optional comma-separated rule IDs to skip (e.g. PII014)"
+    required: false
+    default: ""
+  sarif:
+    description: "Optional path to write a SARIF 2.1.0 report for GitHub Code Scanning"
+    required: false
+    default: ""
+  report-md:
+    description: "Optional path to write a Markdown report (always rendered to GitHub Step Summary too)"
+    required: false
+    default: ""
+  fail-on-leak:
+    description: "Fail the workflow step (exit 1) when failing findings are detected"
+    required: false
+    default: "true"
+
+outputs:
+  exit-code:
+    description: "Exit code returned by piism scan (0 = clean, 1 = leak detected, 2 = error)"
+    value: ${{ steps.scan.outputs.exit_code }}
+  sarif-file:
+    description: "Path to generated SARIF 2.1.0 file (empty if sarif input not set)"
+    value: ${{ steps.scan.outputs.sarif_file }}
+  report-md-file:
+    description: "Path to generated Markdown report (empty if report-md input not set)"
+    value: ${{ steps.scan.outputs.report_md_file }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Download & SHA-256 verify piism binary
+      id: install
+      shell: bash
+      env:
+        PIISM_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        case "${RUNNER_OS:-Linux}" in
+          Linux)   os="linux" ;;
+          macOS)   os="darwin" ;;
+          Windows) os="windows" ;;
+          *) echo "::error::Unsupported runner OS: ${RUNNER_OS:-unknown}" >&2; exit 2 ;;
+        esac
+        case "${RUNNER_ARCH:-X64}" in
+          X64|AMD64) arch="amd64" ;;
+          ARM64)     arch="arm64" ;;
+          *) echo "::error::Unsupported runner arch: ${RUNNER_ARCH:-unknown}" >&2; exit 2 ;;
+        esac
+
+        asset="piism-${os}-${arch}"
+        if [ "$os" = "windows" ]; then
+          asset="${asset}.exe"
+        fi
+
+        if [ "$PIISM_VERSION" = "latest" ]; then
+          base_url="https://github.com/Ahmed-Gomaa1/piism/releases/latest/download"
+        else
+          base_url="https://github.com/Ahmed-Gomaa1/piism/releases/download/${PIISM_VERSION}"
+        fi
+
+        tmp_dir="${RUNNER_TEMP}/piism-bin"
+        mkdir -p "$tmp_dir"
+        bin_path="${tmp_dir}/${asset}"
+        sums_path="${tmp_dir}/checksums.txt"
+
+        curl -fsSL "${base_url}/${asset}" -o "$bin_path"
+        curl -fsSL "${base_url}/checksums.txt" -o "$sums_path"
+
+        expected_sha=$(awk -v f="$asset" '$2 == f || $2 == ("*" f) { print $1; exit }' "$sums_path")
+        if [ -z "$expected_sha" ]; then
+          echo "::error::Asset ${asset} not found in checksums.txt" >&2
+          exit 2
+        fi
+
+        if command -v sha256sum >/dev/null 2>&1; then
+          actual_sha=$(sha256sum "$bin_path" | awk '{ print $1 }')
+        else
+          actual_sha=$(shasum -a 256 "$bin_path" | awk '{ print $1 }')
+        fi
+
+        if [ "$actual_sha" != "$expected_sha" ]; then
+          echo "::error::SHA-256 mismatch for ${asset} (expected ${expected_sha}, got ${actual_sha})" >&2
+          exit 2
+        fi
+
+        chmod +x "$bin_path"
+        echo "bin=${bin_path}" >> "$GITHUB_OUTPUT"
+
+    - name: Run piism scan
+      id: scan
+      shell: bash
+      env:
+        PIISM_BIN: ${{ steps.install.outputs.bin }}
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_SAMPLE: ${{ inputs.sample }}
+        INPUT_ONLY: ${{ inputs.only }}
+        INPUT_EXCLUDE: ${{ inputs.exclude }}
+        INPUT_SARIF: ${{ inputs.sarif }}
+        INPUT_REPORT_MD: ${{ inputs.report-md }}
+        INPUT_FAIL_ON_LEAK: ${{ inputs.fail-on-leak }}
+      run: |
+        set -euo pipefail
+        summary_md="${INPUT_REPORT_MD:-${RUNNER_TEMP}/piism-summary.md}"
+
+        args=("scan" "--report-md" "$summary_md")
+        if [ -n "$INPUT_CONFIG" ]; then
+          args+=("--config" "$INPUT_CONFIG")
+        fi
+        if [ -n "$INPUT_SAMPLE" ]; then
+          args+=("--sample" "$INPUT_SAMPLE")
+        fi
+        if [ -n "$INPUT_ONLY" ]; then
+          args+=("--only" "$INPUT_ONLY")
+        fi
+        if [ -n "$INPUT_EXCLUDE" ]; then
+          args+=("--exclude" "$INPUT_EXCLUDE")
+        fi
+        if [ -n "$INPUT_SARIF" ]; then
+          args+=("--sarif")
+        fi
+        args+=("$INPUT_PATH")
+
+        set +e
+        if [ -n "$INPUT_SARIF" ]; then
+          "$PIISM_BIN" "${args[@]}" > "$INPUT_SARIF"
+          rc=$?
+        else
+          "$PIISM_BIN" "${args[@]}"
+          rc=$?
+        fi
+        set -e
+
+        if [ -f "$summary_md" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          cat "$summary_md" >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+        echo "exit_code=${rc}" >> "$GITHUB_OUTPUT"
+        echo "sarif_file=${INPUT_SARIF}" >> "$GITHUB_OUTPUT"
+        echo "report_md_file=${INPUT_REPORT_MD}" >> "$GITHUB_OUTPUT"
+
+        if [ "$rc" -eq 2 ]; then
+          exit 2
+        fi
+        if [ "$rc" -eq 1 ] && [ "$INPUT_FAIL_ON_LEAK" = "true" ]; then
+          exit 1
+        fi

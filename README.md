@@ -165,11 +165,13 @@ custom_rules:
 
 ## GitHub Actions CI gate
 
+Drop `piism` into any pull request workflow (downloads the SHA-256 verified release binary, writes a Markdown summary to `$GITHUB_STEP_SUMMARY`, and optionally uploads SARIF 2.1.0 to GitHub Code Scanning):
+
 ```yaml
-- name: Scan data fixtures for PII and secrets
-  run: |
-    go install github.com/Ahmed-Gomaa1/piism/cmd/piism@latest
-    piism scan --sarif ./data > piism.sarif
+- uses: Ahmed-Gomaa1/piism@v0.9.0
+  with:
+    path: ./data
+    sarif: piism.sarif
 
 - uses: github/codeql-action/upload-sarif@v3
   if: always()
