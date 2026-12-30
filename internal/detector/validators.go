@@ -60,6 +60,9 @@ var validEgyptianGovCodes = map[string]bool{
 //
 // Proprietary domestic card ranges outside these prefixes can be added via custom_rules in piism.yaml.
 func IsValidCardPAN(raw string) bool {
+	if !hasValidCardGrouping(raw) {
+		return false
+	}
 	var digits [19]byte
 	n := 0
 	for i := 0; i < len(raw); i++ {
@@ -80,6 +83,48 @@ func IsValidCardPAN(raw string) bool {
 		return false
 	}
 	return IsValidLuhn(raw)
+}
+
+// hasValidCardGrouping accepts ungrouped digits or standard payment card groupings
+// (4-4-4-4, 4-4-4-1..4, 4-4-4-4-1..3, Amex 4-6-5, Diners 4-6-4), rejecting unrelated
+// space-separated numeric table cells like "2692 1577 1040 55 20".
+func hasValidCardGrouping(raw string) bool {
+	var groups [8]int
+	g := 0
+	cur := 0
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c == ' ' || c == '-' {
+			if cur == 0 || g >= len(groups)-1 {
+				return false
+			}
+			groups[g] = cur
+			g++
+			cur = 0
+		} else {
+			cur++
+		}
+	}
+	if cur == 0 {
+		return false
+	}
+	groups[g] = cur
+	g++
+	if g == 1 {
+		return true // Continuous ungrouped PAN
+	}
+	// Standard 4-digit card blocks: 4-4-4-4, 4-4-4-1..4, 4-4-4-4-1..3
+	if g == 4 && groups[0] == 4 && groups[1] == 4 && groups[2] == 4 && groups[3] >= 1 && groups[3] <= 4 {
+		return true
+	}
+	if g == 5 && groups[0] == 4 && groups[1] == 4 && groups[2] == 4 && groups[3] == 4 && groups[4] >= 1 && groups[4] <= 3 {
+		return true
+	}
+	// Amex (4-6-5) or Diners Club (4-6-4)
+	if g == 3 && groups[0] == 4 && groups[1] == 6 && (groups[2] == 5 || groups[2] == 4) {
+		return true
+	}
+	return false
 }
 
 func matchesCardNetwork(d []byte) bool {
@@ -290,8 +335,31 @@ func IsValidEgyptianNID(raw string) bool {
 		return false
 	}
 
+	// Reject 14-digit YYYYMMDDHHMMSS timestamps (e.g. "20211012113022" = 2021-10-12 11:30:22)
+	// which otherwise mimic a 1900s Egyptian National ID born in 1900..1903.
+	if isCompactTimestamp14(raw) {
+		return false
+	}
+
 	govCode := raw[7:9]
 	return validEgyptianGovCodes[govCode]
+}
+
+func isCompactTimestamp14(raw string) bool {
+	if len(raw) != 14 {
+		return false
+	}
+	yyyy := int(raw[0]-'0')*1000 + int(raw[1]-'0')*100 + int(raw[2]-'0')*10 + int(raw[3]-'0')
+	mo := int(raw[4]-'0')*10 + int(raw[5]-'0')
+	dy := int(raw[6]-'0')*10 + int(raw[7]-'0')
+	hh := int(raw[8]-'0')*10 + int(raw[9]-'0')
+	mi := int(raw[10]-'0')*10 + int(raw[11]-'0')
+	ss := int(raw[12]-'0')*10 + int(raw[13]-'0')
+	if yyyy < 2000 || yyyy > 2039 || mo < 1 || mo > 12 || dy < 1 || dy > 31 || hh > 23 || mi > 59 || ss > 59 {
+		return false
+	}
+	dt := time.Date(yyyy, time.Month(mo), dy, 0, 0, 0, 0, time.UTC)
+	return dt.Year() == yyyy && int(dt.Month()) == mo && dt.Day() == dy
 }
 
 // ShannonEntropy computes the information entropy (bits per character) of s:
@@ -476,10 +544,12 @@ var swiftAllAlphaHubs = map[string]bool{
 	"AUSY": true, "CATT": true, "CAMM": true, "TRIS": true, "INBB": true, "BRRJ": true, "BRSP": true,
 }
 
-// swiftUppercaseOnlyHubs lists hub suffixes that coincide with ordinary lowercase English word endings
-// (e.g. "reassess" -> SESS, "nonlegal" -> EGAL) and therefore require uppercase when 8 chars all-alpha.
-var swiftUppercaseOnlyHubs = map[string]bool{
-	"SESS": true, "EGAL": true,
+// swiftLowercaseSafeHubs lists unambiguous MENA/GCC financial center suffixes safe to accept
+// even in lowercase 8-char all-alpha form (never colliding with English words or European surnames
+// like "broadest", "grandest", "immodest", "dimitris", "lebedeff", "reassess", "nonlegal").
+var swiftLowercaseSafeHubs = map[string]bool{
+	"EGCX": true, "EGCA": true, "SARI": true, "SAJE": true, "SAKH": true,
+	"AEAD": true, "AEAA": true, "AEDX": true, "QAQA": true, "KWKW": true, "BHBM": true,
 }
 
 // swiftNonBankPrefixes rejects common English/technical 4-letter prefixes that collide with
@@ -575,8 +645,8 @@ func IsValidSWIFTBIC(raw string) bool {
 		if hasLocDigit {
 			return true
 		}
-		if swiftUppercaseOnlyHubs[s[4:8]] && trimmed != s {
-			return false
+		if trimmed != s {
+			return swiftLowercaseSafeHubs[s[4:8]]
 		}
 		return swiftAllAlphaHubs[s[4:8]]
 	}
@@ -713,8 +783,9 @@ var versionContextTokens = map[string]bool{
 // (including sentence-final IPs like "185.199.108.153." and syslog prefixes like "nginx: 185.199.108.153").
 func IsLikelyPublicIPv4InContext(text string, start, end int, match string) bool {
 	// Reject part of a longer dotted numeric chain (OID like 1.3.6.1.4.1 or 5-part version),
+	// and Windows CBS package version strings preceded by '~' (e.g. "~amd64~~6.1.1.0"),
 	// while allowing a trailing sentence-ending period (e.g. "from 185.199.108.153.").
-	if start > 0 && text[start-1] == '.' {
+	if start > 0 && (text[start-1] == '.' || text[start-1] == '~') {
 		return false
 	}
 	if end < len(text) && text[end] == '.' && end+1 < len(text) && text[end+1] >= '0' && text[end+1] <= '9' {

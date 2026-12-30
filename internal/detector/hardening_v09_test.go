@@ -161,4 +161,19 @@ func TestV09AdversarialPrecisionAndRecallHardening(t *testing.T) {
 			t.Errorf("M4: expected real public IPv4 match on %q, got %+v", s, f)
 		}
 	}
+
+	// 9. Real-World Public Dataset Audit Hardening (discovered on 16 HF/Loghub datasets):
+	realWorldFPs := []string{
+		"Package_for_KB3121255~31bf3856ad364e35~amd64~~6.1.1.0",  // Windows CBS version
+		"Verification succeeded for blk_-4980916519894289629",    // Hadoop HDFS negative int64 block ID
+		"payments due: 2692 1577 1040 55 20 total",               // Space-separated financial table row
+		"ratio 1/85 = 0.01176470588 rounded",                     // Floating-point decimal mimicking 011 phone
+		"timestamp 20211012113022 archived",                      // 14-digit YYYYMMDDHHMMSS mimicking 1902 Egyptian NID
+		"broadest grandest immodest dimitris lebedeff in emails", // Lowercase prose/surname SWIFT hubs
+	}
+	for _, s := range realWorldFPs {
+		if f := eng.Scan(s); len(f) != 0 {
+			t.Errorf("Real-world public audit FP still firing on %q: %+v", s, f)
+		}
+	}
 }

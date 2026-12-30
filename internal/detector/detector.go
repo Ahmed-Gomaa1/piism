@@ -110,14 +110,22 @@ func NewEngine(onlyIDs []string, excludeIDs []string) *Engine {
 func NewEngineWithCustom(onlyIDs []string, excludeIDs []string, customRules []Rule) *Engine {
 	rules := []Rule{
 		{
-			ID:         "PII001",
-			Name:       "credit-card-pan",
-			Category:   CategoryFinancial,
+			ID:       "PII001",
+			Name:     "credit-card-pan",
+			Category: CategoryFinancial,
 			Confidence: "high",
 			Priority:   99,
 			// Matches 13-19 digit card numbers optionally grouped by spaces or hyphens (always ends on a digit).
 			Pattern:  regexp.MustCompile(`\b\d(?:[ -]?\d){12,18}\b`),
 			Validate: IsValidCardPAN,
+			ValidateContext: func(text string, start, _ int, _ string) bool {
+				// Reject negative signed 64-bit IDs (e.g. Hadoop HDFS "blk_-4980916519894289629", "id=-498...")
+				// and underscore-prefixed technical identifiers.
+				if start > 0 && (text[start-1] == '-' || text[start-1] == '_') {
+					return false
+				}
+				return true
+			},
 			preCheck: func(_ string, st *textStats) bool { return st.digits >= 13 },
 		},
 		{
@@ -174,6 +182,10 @@ func NewEngineWithCustom(onlyIDs []string, excludeIDs []string, customRules []Ru
 			Pattern:  regexp.MustCompile(`(?:\B\+(?:20|44|49|33|31|34|39|966|971|965|974|1)[ -]?(?:\(0\)[ -]?|\(\d{3}\)[ -]?)?(?:\d[ -]?){6,12}\d|\b00(?:20|44|49|33|31|34|39|966|971|965|974|1)[ -]?(?:\(0\)[ -]?)?[1-9](?:[ -]?\d){7,11}|\b01[0125](?:[ -]?\d{4}[ -]?\d{4}|\d[ -]?\d{3}[ -]?\d{4}|\d{8}))\b`),
 			Validate: IsValidPhoneNumber,
 			ValidateContext: func(text string, start, _ int, match string) bool {
+				// Reject fractional decimal numbers (e.g. "0.01176470588" from 1/85).
+				if start > 0 && text[start-1] == '.' {
+					return false
+				}
 				// Avoid matching "0044 ..." or "0044-..." chunks inside grouped invalid IBANs/account numbers.
 				if strings.HasPrefix(match, "00") && start >= 2 && (text[start-1] == ' ' || text[start-1] == '-') {
 					prev := text[start-2]
