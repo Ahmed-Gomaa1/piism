@@ -179,6 +179,8 @@ Drop `piism` into any pull request workflow (downloads the SHA-256 verified rele
     sarif_file: piism.sarif
 ```
 
+See [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md) for Git `pre-commit` hooks (`.pre-commit-hooks.yaml`), DuckDB cross-table `JOIN` pipelines, and `dbt` staging recipes.
+
 ## Performance
 
 Measured on `Intel Core i7-7820HQ @ 2.90 GHz` (synthetic banking datasets, all 14 built-in rules active):
