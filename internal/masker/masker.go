@@ -10,11 +10,29 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 
 	"github.com/Ahmed-Gomaa1/piism/internal/config"
 	"github.com/Ahmed-Gomaa1/piism/internal/detector"
 )
+
+const maxMaskLineBytes = 16 * 1024 * 1024
+
+func readBoundedMaskLine(br *bufio.Reader) ([]byte, error) {
+	var buf []byte
+	for {
+		frag, err := br.ReadSlice('\n')
+		if len(buf)+len(frag) > maxMaskLineBytes {
+			return nil, fmt.Errorf("line exceeds maximum supported length (%d bytes)", maxMaskLineBytes)
+		}
+		buf = append(buf, frag...)
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		return buf, err
+	}
+}
 
 // Mode controls how detected sensitive tokens are transformed.
 type Mode string
@@ -313,7 +331,7 @@ func (m *Masker) MaskJSONL(r io.Reader, w io.Writer) (Stats, error) {
 	var stats Stats
 
 	for {
-		line, err := br.ReadBytes('\n')
+		line, err := readBoundedMaskLine(br)
 		if len(line) == 0 && err == io.EOF {
 			break
 		}
@@ -360,13 +378,29 @@ func (m *Masker) maskJSONValue(path string, v any) (any, int) {
 	case map[string]any:
 		total := 0
 		out := make(map[string]any, len(val))
-		for k, child := range val {
+		// Sort keys for deterministic collision disambiguation when multiple keys redact to the same token.
+		keys := make([]string, 0, len(val))
+		for k := range val {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			child := val[k]
 			nextPath := k
 			if path != "" {
 				nextPath = path + "." + k
 			}
 			outKey, keyCount := m.MaskString(k)
 			total += keyCount
+			if _, exists := out[outKey]; exists {
+				for suffix := 2; ; suffix++ {
+					cand := fmt.Sprintf("%s_%d", outKey, suffix)
+					if _, taken := out[cand]; !taken {
+						outKey = cand
+						break
+					}
+				}
+			}
 			maskedChild, c := m.maskJSONValue(nextPath, child)
 			out[outKey] = maskedChild
 			total += c
@@ -411,47 +445,138 @@ func isMaskedFieldToken(s string) bool {
 	return true
 }
 
-func isPEMBeginLine(s string) bool {
-	return strings.Contains(s, "-----BEGIN ") && strings.Contains(s, "PRIVATE KEY-----")
+func (m *Masker) hasUnclosedPEMBegin(body string) bool {
+	// Only trigger multi-line PEM buffering when PII012 actually matches an unclosed BEGIN header
+	// on this line (respects --exclude PII012, --only, and ignore_patterns!).
+	findings := m.engine.Scan(body)
+	for _, f := range findings {
+		if f.RuleID != "PII012" {
+			continue
+		}
+		if m.policy != nil && m.policy.ShouldIgnoreValue(f.Value) {
+			continue
+		}
+		if !strings.Contains(f.Value, "-----END ") {
+			return true
+		}
+	}
+	return false
 }
 
 func isPEMEndLine(s string) bool {
-	return strings.Contains(s, "-----END ") && strings.Contains(s, "PRIVATE KEY-----")
+	return strings.Contains(s, "-----END ") && strings.Contains(s, "PRIVATE KEY")
 }
 
-// MaskText streams raw text / log lines (supporting arbitrarily long lines >64KB)
-// and tracks multi-line PEM private key blocks so Base64 key bodies never leak after the header.
+func isPEMBodyLine(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return true
+	}
+	// PEM/PGP armored metadata headers (e.g. "Proc-Type: 4,ENCRYPTED", "DEK-Info: ...", "Version: GnuPG").
+	if strings.HasPrefix(trimmed, "Proc-Type:") || strings.HasPrefix(trimmed, "DEK-Info:") ||
+		strings.HasPrefix(trimmed, "Version:") || strings.HasPrefix(trimmed, "Comment:") {
+		return true
+	}
+	// Standard Base64/ASCII-armor body lines (typically <= 128 chars, strictly Base64 alphabet + '=' CRC).
+	if len(trimmed) > 256 {
+		return false
+	}
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		ok := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			c == '+' || c == '/' || c == '='
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// MaskText streams raw text / log lines (capped at 16MB/line) and safely buffers multi-line
+// PEM/PGP private key blocks when PII012 is active so:
+//   - Full key blocks are masked/hashed as a single unit (distinct HMAC per key, 0 leaked Base64 bytes)
+//   - Unclosed stray headers in logs NEVER delete subsequent non-PEM lines
+//   - `--exclude PII012` / `--only` / `ignore_patterns` are strictly respected.
 func (m *Masker) MaskText(r io.Reader, w io.Writer) (Stats, error) {
 	br := bufio.NewReaderSize(r, 64*1024)
 	bw := bufio.NewWriterSize(w, 64*1024)
 	var stats Stats
-	inPEMBlock := false
+
+	type rawLine struct {
+		body       string
+		hasNewline bool
+	}
+	const maxPEMBufferLines = 256
+	var pemBuf []rawLine
+
+	flushPEMAsPlainLines := func() {
+		for _, pl := range pemBuf {
+			masked, count := m.MaskString(pl.body)
+			stats.TokensMasked += count
+			_, _ = bw.WriteString(masked)
+			if pl.hasNewline {
+				_ = bw.WriteByte('\n')
+			}
+		}
+		pemBuf = pemBuf[:0]
+	}
+
+	flushPEMAsSingleBlock := func() {
+		var combined strings.Builder
+		for i, pl := range pemBuf {
+			if i > 0 {
+				combined.WriteByte('\n')
+			}
+			combined.WriteString(pl.body)
+		}
+		masked, count := m.MaskString(combined.String())
+		stats.TokensMasked += count
+		_, _ = bw.WriteString(masked)
+		if len(pemBuf) > 0 && pemBuf[len(pemBuf)-1].hasNewline {
+			_ = bw.WriteByte('\n')
+		}
+		pemBuf = pemBuf[:0]
+	}
 
 	for {
-		line, err := br.ReadString('\n')
-		if len(line) == 0 && err == io.EOF {
+		rawBytes, err := readBoundedMaskLine(br)
+		if len(rawBytes) == 0 && err == io.EOF {
 			break
 		}
 		if err != nil && err != io.EOF {
 			return stats, err
 		}
 		stats.RowsProcessed++
+		line := string(rawBytes)
 		hasNewline := strings.HasSuffix(line, "\n")
 		body := strings.TrimRight(line, "\r\n")
 
-		if inPEMBlock {
+		if len(pemBuf) > 0 {
 			if isPEMEndLine(body) {
-				inPEMBlock = false
+				pemBuf = append(pemBuf, rawLine{body: body, hasNewline: hasNewline})
+				flushPEMAsSingleBlock()
+				if err == io.EOF {
+					break
+				}
+				continue
 			}
-			// Suppress raw Base64 private key body and footer lines completely.
+			if len(pemBuf) < maxPEMBufferLines && isPEMBodyLine(body) {
+				pemBuf = append(pemBuf, rawLine{body: body, hasNewline: hasNewline})
+				if err == io.EOF {
+					break
+				}
+				continue
+			}
+			// Non-PEM line arrived before END -> unclosed stray header; flush buffered lines safely without deleting anything!
+			flushPEMAsPlainLines()
+		}
+
+		if m.hasUnclosedPEMBegin(body) {
+			pemBuf = append(pemBuf, rawLine{body: body, hasNewline: hasNewline})
 			if err == io.EOF {
 				break
 			}
 			continue
-		}
-
-		if isPEMBeginLine(body) && !isPEMEndLine(body) {
-			inPEMBlock = true
 		}
 
 		masked, count := m.MaskString(body)
@@ -463,6 +588,10 @@ func (m *Masker) MaskText(r io.Reader, w io.Writer) (Stats, error) {
 		if err == io.EOF {
 			break
 		}
+	}
+
+	if len(pemBuf) > 0 {
+		flushPEMAsPlainLines()
 	}
 
 	return stats, bw.Flush()

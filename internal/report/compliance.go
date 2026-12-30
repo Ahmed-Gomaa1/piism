@@ -111,7 +111,11 @@ func WriteComplianceMarkdown(w io.Writer, version string, rep engine.Report, obs
 	fmt.Fprintf(&b, "- **Generated (UTC):** `%s`\n", time.Now().UTC().Format(time.RFC3339))
 	fmt.Fprintf(&b, "- **Audit Status:** **%s**\n", status)
 	fmt.Fprintf(&b, "- **Coverage:** `%d` source(s) · `%d` row(s) scanned in `%dms`\n", rep.FilesScanned, rep.RowsScanned, rep.DurationMs)
-	fmt.Fprintf(&b, "- **Findings:** `%d` total (`%d` failing policy)\n\n", rep.TotalMatches, rep.FailingMatches)
+	fmt.Fprintf(&b, "- **Findings:** `%d` total (`%d` failing policy)\n", rep.TotalMatches, rep.FailingMatches)
+	if rep.Truncated {
+		fmt.Fprintf(&b, "- **Notice:** Detailed match list was capped at `%d` entries to bound memory; inventory counts below reflect the captured subset.\n", len(rep.Matches))
+	}
+	b.WriteString("\n")
 
 	b.WriteString("## 1. Sensitive Data Inventory Matrix\n\n")
 	if len(inv) == 0 {
@@ -185,6 +189,7 @@ const complianceHTMLTemplate = `<!DOCTYPE html>
     <div class="kpi"><div class="label">Total Findings</div><div class="val">{{.TotalMatches}}</div></div>
     <div class="kpi"><div class="label">Duration</div><div class="val">{{.DurationMs}}ms</div></div>
   </div>
+  {{if .Truncated}}<p class="note"><strong>Notice:</strong> Detailed match list was capped at {{.CapturedMatches}} entries to bound memory; inventory hit counts reflect the captured subset.</p>{{end}}
 
   <h2>1. Sensitive Data Inventory Matrix</h2>
   {{if .Inventory}}
@@ -227,29 +232,33 @@ var parsedComplianceTmpl = template.Must(template.New("compliance").Parse(compli
 // WriteComplianceHTML renders a self-contained, offline, XSS-safe HTML Data Privacy Audit Report.
 func WriteComplianceHTML(w io.Writer, version string, rep engine.Report, observedCols []string) error {
 	data := struct {
-		Version        string
-		GeneratedAt    string
-		Failed         bool
-		Warned         bool
-		FilesScanned   int
-		RowsScanned    int
-		TotalMatches   int
-		FailingMatches int
-		DurationMs     int64
-		Inventory      []InventoryRow
-		KYCSuggestions []string
+		Version         string
+		GeneratedAt     string
+		Failed          bool
+		Warned          bool
+		Truncated       bool
+		CapturedMatches int
+		FilesScanned    int
+		RowsScanned     int
+		TotalMatches    int
+		FailingMatches  int
+		DurationMs      int64
+		Inventory       []InventoryRow
+		KYCSuggestions  []string
 	}{
-		Version:        version,
-		GeneratedAt:    time.Now().UTC().Format(time.RFC3339),
-		Failed:         rep.FailingMatches > 0,
-		Warned:         rep.FailingMatches == 0 && rep.TotalMatches > 0,
-		FilesScanned:   rep.FilesScanned,
-		RowsScanned:    rep.RowsScanned,
-		TotalMatches:   rep.TotalMatches,
-		FailingMatches: rep.FailingMatches,
-		DurationMs:     rep.DurationMs,
-		Inventory:      BuildInventory(rep),
-		KYCSuggestions: config.SuggestKYCColumns(observedCols),
+		Version:         version,
+		GeneratedAt:     time.Now().UTC().Format(time.RFC3339),
+		Failed:          rep.FailingMatches > 0,
+		Warned:          rep.FailingMatches == 0 && rep.TotalMatches > 0,
+		Truncated:       rep.Truncated,
+		CapturedMatches: len(rep.Matches),
+		FilesScanned:    rep.FilesScanned,
+		RowsScanned:     rep.RowsScanned,
+		TotalMatches:    rep.TotalMatches,
+		FailingMatches:  rep.FailingMatches,
+		DurationMs:      rep.DurationMs,
+		Inventory:       BuildInventory(rep),
+		KYCSuggestions:  config.SuggestKYCColumns(observedCols),
 	}
 	return parsedComplianceTmpl.Execute(w, data)
 }

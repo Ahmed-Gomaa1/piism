@@ -85,6 +85,7 @@ type Rule struct {
 	Confidence      string
 	Priority        int // Higher priority wins when two rules match overlapping byte spans
 	Pattern         *regexp.Regexp
+	TrimMatch       func(match string) string // Optional span trimmer (e.g. exact IBAN country length)
 	Validate        func(match string) bool
 	ValidateContext func(text string, start, end int, match string) bool
 	preCheck        func(text string, st *textStats) bool
@@ -125,10 +126,12 @@ func NewEngineWithCustom(onlyIDs []string, excludeIDs []string, customRules []Ru
 			Category:   CategoryFinancial,
 			Confidence: "high",
 			Priority:   95,
-			// Matches continuous or 4-char grouped EU/UK/MENA IBANs (upper/lower) without swallowing trailing prose words (e.g. "ref", "OK").
-			Pattern:  regexp.MustCompile(`\b(?:[A-Za-z]{2}\d{2}[A-Za-z0-9]{11,30}|[A-Za-z]{2}\d{2}(?:[ -][A-Za-z0-9]{4}){2,7}(?:[ -]\d{1,3})?)\b`),
-			Validate: IsValidIBAN,
-			preCheck: func(_ string, st *textStats) bool { return st.length >= 15 && st.letters >= 2 && st.digits >= 2 },
+			// Matches continuous or grouped EU/UK/MENA IBANs (upper/lower, incl. alphanumeric endings);
+			// TrimIBANSpan trims to exact ISO 13616 country length so trailing words/amounts ("500", "PAID") are never swallowed.
+			Pattern:   regexp.MustCompile(`\b(?:[A-Za-z]{2}\d{2}[A-Za-z0-9]{11,30}|[A-Za-z]{2}\d{2}(?:[ -][A-Za-z0-9]{1,4}){2,8})\b`),
+			TrimMatch: TrimIBANSpan,
+			Validate:  IsValidIBAN,
+			preCheck:  func(_ string, st *textStats) bool { return st.length >= 15 && st.letters >= 2 && st.digits >= 2 },
 		},
 		{
 			ID:         "PII003",
@@ -167,12 +170,12 @@ func NewEngineWithCustom(onlyIDs []string, excludeIDs []string, customRules []Ru
 			Category:   CategoryPII,
 			Confidence: "medium",
 			Priority:   60,
-			// International E.164 (+20/+44/... or 0020/0044/..., including +20 (0)10 / +20 010) OR local Egyptian mobile (010/011/012/015, 3-4-4 or 4-3-4).
-			Pattern:  regexp.MustCompile(`(?:\B\+(?:20|44|49|33|31|34|39|966|971|965|974|1)[ -]?(?:\(0\)[ -]?)?(?:\d[ -]?){8,12}\d|\b00(?:20|44|49|33|31|34|39|966|971|965|974|1)[ -]?(?:\(0\)[ -]?)?[1-9](?:[ -]?\d){7,11}|\b01[0125](?:[ -]?\d{4}[ -]?\d{4}|\d[ -]?\d{3}[ -]?\d{4}|\d{8}))\b`),
+			// International E.164 (+20/+44/+965/+974/+1/... or 00..., incl. +20 (0)10 and +1 (555) 234-5678) OR local Egyptian mobile.
+			Pattern:  regexp.MustCompile(`(?:\B\+(?:20|44|49|33|31|34|39|966|971|965|974|1)[ -]?(?:\(0\)[ -]?|\(\d{3}\)[ -]?)?(?:\d[ -]?){6,12}\d|\b00(?:20|44|49|33|31|34|39|966|971|965|974|1)[ -]?(?:\(0\)[ -]?)?[1-9](?:[ -]?\d){7,11}|\b01[0125](?:[ -]?\d{4}[ -]?\d{4}|\d[ -]?\d{3}[ -]?\d{4}|\d{8}))\b`),
 			Validate: IsValidPhoneNumber,
 			ValidateContext: func(text string, start, _ int, match string) bool {
-				// Avoid matching "0044 ..." chunks inside space-grouped invalid IBANs/account numbers (e.g. "DE90 3704 0044 ...").
-				if strings.HasPrefix(match, "00") && start >= 2 && text[start-1] == ' ' {
+				// Avoid matching "0044 ..." or "0044-..." chunks inside grouped invalid IBANs/account numbers.
+				if strings.HasPrefix(match, "00") && start >= 2 && (text[start-1] == ' ' || text[start-1] == '-') {
 					prev := text[start-2]
 					if prev >= '0' && prev <= '9' {
 						return false
@@ -259,12 +262,12 @@ func NewEngineWithCustom(onlyIDs []string, excludeIDs []string, customRules []Ru
 			Category:   CategorySecret,
 			Confidence: "high",
 			Priority:   100,
-			// Matches the entire PEM private key block (header + Base64 body + footer) when present,
-			// or standalone header lines in line-by-line log streams (including ENCRYPTED PRIVATE KEY).
-			Pattern:  regexp.MustCompile(`(?s)-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----(?:.*?-----END (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----)?`),
+			// Matches full PEM/PGP private key blocks (header + Base64 body + footer) when present,
+			// or standalone header lines in line-by-line streams (incl. ENCRYPTED PRIVATE KEY and PGP PRIVATE KEY BLOCK).
+			Pattern:  regexp.MustCompile(`(?s)-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----(?:.*?-----END (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----)?`),
 			Validate: nil,
 			preCheck: func(text string, st *textStats) bool {
-				return st.hasDash && strings.Contains(text, "PRIVATE KEY-----")
+				return st.hasDash && strings.Contains(text, "PRIVATE KEY")
 			},
 		},
 		{
@@ -273,8 +276,8 @@ func NewEngineWithCustom(onlyIDs []string, excludeIDs []string, customRules []Ru
 			Category:   CategorySecret,
 			Confidence: "high",
 			Priority:   99, // Higher than email so user:pass@host isn't split by PII003
-			// Supports optional username (e.g. redis://:pass@host) and base64 '/' inside passwords.
-			Pattern:  regexp.MustCompile(`\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|sqlserver|mssql|amqp|amqps)://[^:\s/"']*:[^@\s"'<>]+@[^\s"'<>]+`),
+			// Excludes '@' from username to prevent spanning across passwordless URIs; allows optional username (redis://:pass@host) and '/' in base64 passwords.
+			Pattern:  regexp.MustCompile(`\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|sqlserver|mssql|amqp|amqps)://[^:\s/"'@]*:[^@\s"'<>?,]+@[^\s"'<>]+`),
 			Validate: IsLikelyDBSecretURI,
 			preCheck: func(text string, st *textStats) bool {
 				return st.hasColon && st.hasAt && strings.Contains(text, "://")
@@ -425,6 +428,12 @@ func (e *Engine) scan(text string, usePreCheck bool) []Finding {
 		for _, loc := range matches {
 			start, end := loc[0], loc[1]
 			normVal := scanText[start:end]
+			if rule.TrimMatch != nil {
+				if trimmed := rule.TrimMatch(normVal); trimmed != "" && len(trimmed) < len(normVal) {
+					normVal = trimmed
+					end = start + len(trimmed)
+				}
+			}
 			if rule.Validate != nil && !rule.Validate(normVal) {
 				continue
 			}

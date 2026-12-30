@@ -67,7 +67,7 @@ func OpenStream(r io.Reader, format string, filename string) (Stream, error) {
 	case "text", "log":
 		return newTextStream(r), nil
 	default:
-		return nil, fmt.Errorf("unsupported format %q (use auto, csv, tsv, jsonl, or text)", format)
+		return nil, fmt.Errorf("unsupported format %q (use auto, csv, tsv, jsonl, or text)", resolved)
 	}
 }
 
@@ -196,19 +196,47 @@ func (s *jsonlStream) Next() (Record, error) {
 	}
 }
 
+// isLikelyDataKey returns true when a JSON map key looks like a data value (email, phone, secret,
+// URI, or long token) rather than a schema field name, so column labels never leak raw PII/secrets.
+func isLikelyDataKey(k string) bool {
+	if len(k) > 40 {
+		return true
+	}
+	if strings.ContainsAny(k, "@+/:") {
+		return true
+	}
+	digits := 0
+	for i := 0; i < len(k); i++ {
+		if k[i] >= '0' && k[i] <= '9' {
+			digits++
+		}
+	}
+	return digits >= 6 || strings.HasPrefix(k, "sk_live_") || strings.HasPrefix(k, "ghp_") ||
+		strings.HasPrefix(k, "github_pat_") || strings.HasPrefix(k, "AIza") ||
+		strings.HasPrefix(k, "AKIA") || strings.HasPrefix(k, "ASIA") || strings.HasPrefix(k, "eyJ")
+}
+
 // flattenJSON walks nested JSON maps and arrays recursively so PII buried inside nested payloads,
-// 64-bit numeric fields, or JSON object keys is reported with its exact field path.
+// 64-bit numeric fields, or JSON object keys is reported cleanly without leaking raw secret keys into column labels.
 func flattenJSON(prefix string, v any, out *[]Field) {
 	switch val := v.(type) {
 	case map[string]any:
 		for k, child := range val {
-			nextPath := k
-			if prefix != "" {
-				nextPath = prefix + "." + k
+			safeSeg := k
+			if isLikelyDataKey(k) {
+				safeSeg = "<key>"
 			}
-			// Also expose key text when it could itself embed PII (e.g. {"ahmed@nbk.com": {...}}).
-			if strings.ContainsAny(k, "@+0123456789:-") {
-				*out = append(*out, Field{Column: nextPath + ".$key", Value: k})
+			nextPath := safeSeg
+			if prefix != "" {
+				nextPath = prefix + "." + safeSeg
+			}
+			// Scan key text (using safe parent path label so raw secret keys never leak into Match.Column or ObservedColumns).
+			if len(k) >= 8 {
+				keyCol := "$key"
+				if prefix != "" {
+					keyCol = prefix + ".$key"
+				}
+				*out = append(*out, Field{Column: keyCol, Value: k})
 			}
 			flattenJSON(nextPath, child, out)
 		}

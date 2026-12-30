@@ -110,4 +110,55 @@ func TestV09AdversarialPrecisionAndRecallHardening(t *testing.T) {
 	if f := eng.Scan("Dummy SSN 219-09-9999 and git@github.com:Ahmed-Gomaa1/piism.git"); len(f) != 0 {
 		t.Errorf("expected 0 FPs on Woolworth SSN & git SSH remote, got %+v", f)
 	}
+
+	// 8. Round-2 QA Audit Hardening:
+	// H3: Grouped exact-multiple-of-4 IBAN followed by amount/word + alphanumeric trailing group.
+	for _, s := range []string{
+		"Transfer to SA03 8000 0000 6080 1016 7519 500 SAR",
+		"Wire SA03 8000 0000 6080 1016 7519 PAID today",
+		"IBAN CH93 0076 2011 6238 5295 7 settled",
+	} {
+		f := eng.Scan(s)
+		if len(f) != 1 || f[0].RuleID != "PII002" {
+			t.Errorf("H3: expected PII002 on %q, got %+v", s, f)
+		}
+	}
+
+	// H4: Kuwait (+965), Qatar (+974), US parens (+1 (555)), and hyphenated invalid IBAN guard.
+	for _, s := range []string{"+965 9912 3456", "+974 5512 3456", "+1 (555) 234-5678"} {
+		if f := eng.Scan("Contact " + s); len(f) != 1 || f[0].RuleID != "PII005" {
+			t.Errorf("H4: expected PII005 on %q, got %+v", s, f)
+		}
+	}
+	if f := eng.Scan("Invalid DE90-3704-0044-0532-0130-00"); len(f) != 0 {
+		t.Errorf("H4: hyphenated invalid IBAN triggered phone FP: %+v", f)
+	}
+
+	// H5: Passwordless DB URIs must NOT cross '@' or host:port into PII013 SECRET.
+	if f := eng.Scan("replica1=postgres://ro@db1:5432/app,replica2=postgres://ro@db2:5432/app"); len(f) != 0 {
+		t.Errorf("H5: passwordless DB URIs triggered FP: %+v", f)
+	}
+	if f := eng.Scan("postgres://db.internal:5432/app?contact=alice@corp.com"); len(f) != 1 || f[0].RuleID != "PII003" {
+		t.Errorf("H5: expected only email PII003 (not PII013), got %+v", f)
+	}
+
+	// H6: Standard OpenPGP private key block.
+	pgp := "-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG\n\nlQOYBGN1234567890==\n-----END PGP PRIVATE KEY BLOCK-----"
+	if f := eng.Scan(pgp); len(f) != 1 || f[0].RuleID != "PII012" || !strings.Contains(f[0].Value, "lQOYBGN1234567890==") {
+		t.Errorf("H6: expected full PGP PRIVATE KEY BLOCK match, got %+v", f)
+	}
+
+	// M3: Lowercase English words ("reassess", "nonlegal") and dev/banking stems ("branch20", "credit24") rejected.
+	for _, w := range []string{"reassess", "nonlegal", "branch20", "credit24", "profit24", "commit24", "express0001"} {
+		if f := eng.Scan("Status " + w + " ok"); len(f) != 0 {
+			t.Errorf("M3: unexpected SWIFT FP on %q: %+v", w, f)
+		}
+	}
+
+	// M4: Sentence-final public IPv4 and syslog service prefix MUST match.
+	for _, s := range []string{"Client connected from 185.199.108.153.", "nginx: 185.199.108.153 GET /"} {
+		if f := eng.Scan(s); len(f) != 1 || f[0].RuleID != "PII014" {
+			t.Errorf("M4: expected real public IPv4 match on %q, got %+v", s, f)
+		}
+	}
 }

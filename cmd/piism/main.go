@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -316,6 +317,10 @@ func printTerminalReport(w io.Writer, r engine.Report) {
 		fmt.Fprintf(w, "%-26s %-6d %-22s %-8s %-10s %s\n",
 			label, m.Row, m.Column, m.RuleID, m.Category, m.Preview)
 	}
+	if r.Truncated {
+		fmt.Fprintf(w, "\n[NOTICE] Displayed %d of %d total findings (capped in memory; use --sample or per-file scans for full detail).\n",
+			len(r.Matches), r.TotalMatches)
+	}
 }
 
 func runMask(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer) int {
@@ -522,13 +527,20 @@ func runMask(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer)
 	}
 	defer closeInput()
 
-	if err := initOutput(true); err != nil {
+	if err := initOutput(resolvedFormat != "parquet"); err != nil {
 		fmt.Fprintf(stderr, "Error: %v\n", err)
 		return 2
 	}
 
 	var stats masker.Stats
 	switch resolvedFormat {
+	case "parquet":
+		data, readErr := io.ReadAll(inReader)
+		if readErr != nil {
+			fmt.Fprintf(stderr, "Error reading gzipped parquet %s: %v\n", inputTarget, readErr)
+			return 2
+		}
+		stats, err = m.MaskParquet(bytes.NewReader(data), int64(len(data)), outWriter)
 	case "csv":
 		stats, err = m.MaskCSV(inReader, outWriter)
 	case "tsv":

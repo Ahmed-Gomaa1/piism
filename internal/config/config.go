@@ -187,10 +187,35 @@ func (c *Config) IsForceMaskColumn(col string) bool {
 	return false
 }
 
-// normalizeParquetLogicalPath strips Parquet LIST/MAP internal wrapper suffixes
-// (e.g. "tags.list.element" -> "tags", "attrs.key_value.value" -> "attrs") so column policies match naturally.
+// stripArrayIndices removes JSON array index brackets (e.g. "customers[0].name" -> "customers.name")
+// so policy globs and init --from-scan suggestions match identically across scan and mask.
+func stripArrayIndices(s string) string {
+	if !strings.Contains(s, "[") {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	inBracket := false
+	for i := 0; i < len(s); i++ {
+		if s[i] == '[' {
+			inBracket = true
+			continue
+		}
+		if s[i] == ']' {
+			inBracket = false
+			continue
+		}
+		if !inBracket {
+			b.WriteByte(s[i])
+		}
+	}
+	return b.String()
+}
+
+// normalizeParquetLogicalPath strips Parquet LIST/MAP internal wrapper suffixes and JSON array indices
+// (e.g. "tags.list.element" -> "tags", "customers[0].name" -> "customers.name") so column policies match naturally.
 func normalizeParquetLogicalPath(col string) string {
-	s := strings.ToLower(strings.TrimSpace(col))
+	s := stripArrayIndices(strings.ToLower(strings.TrimSpace(col)))
 	for {
 		switch {
 		case strings.HasSuffix(s, ".list.element"):

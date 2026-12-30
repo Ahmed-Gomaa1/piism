@@ -139,7 +139,7 @@ custom_rules:
 
 - **Financial (PCI-DSS / Banking):** Payment cards with BIN/IIN + Luhn (incl. Egypt Meeza `5078`, Saudi Mada `9682`), 25-country EU/UK/MENA IBAN (`MOD-97`), and SWIFT/BIC (`ISO 9362`).
 - **Identity (GDPR / PDPL):** Egyptian National ID (calendar DOB + governorate codes), MENA/E.164 phone numbers, email, UK NINO, US SSN, public IPv4 — including Eastern Arabic (`٠-٩`) and Persian (`۰-۹`) numerals.
-- **Secrets:** AWS access keys, JWTs, Stripe/GitHub/Google API tokens (Shannon entropy gated), PEM private key headers, and DB connection URIs.
+- **Secrets:** AWS access keys, JWTs, Stripe/GitHub/Google API tokens (Shannon entropy gated), full PEM/OpenPGP private key blocks, and DB connection URIs.
 
 <details>
 <summary>View all 14 built-in rules and validation checks</summary>
@@ -157,9 +157,9 @@ custom_rules:
 | `PII009` | UK NINO | HMRC prefix and suffix allocation rules |
 | `PII010` | US SSN | SSA area/group/serial rules; rejects `123-45-6789` |
 | `PII011` | SWIFT / BIC | ISO 9362 country code + location/branch check |
-| `PII012` | Private key header | PEM block headers (RSA, EC, DSA, OpenSSH, PGP) |
-| `PII013` | Database connection URI | Common DB schemes with credentials; ignores placeholder passwords |
-| `PII014` | Public IPv4 | Valid IPv4 excluding LAN, loopback, link-local, multicast, and RFC 5737 doc ranges |
+| `PII012` | Private key block | Full PEM / OpenPGP private key blocks (RSA, EC, DSA, OpenSSH, Encrypted, PGP) |
+| `PII013` | Database connection URI | Common DB schemes with credentials (incl. password-only Redis & base64 passwords); ignores placeholder passwords |
+| `PII014` | Public IPv4 | Valid public IPv4 excluding LAN, loopback, CGNAT (`100.64/10`), benchmark (`198.18/15`), reserved (`>=240`), RFC 5737, software versions & OIDs |
 
 </details>
 
@@ -179,14 +179,10 @@ custom_rules:
 
 ## Performance
 
-Median across 3 single-file CLI runs measured on `v0.7.0` (core scan/mask path unchanged in `v0.8.0`) on `Intel Core i7-7820HQ @ 2.90 GHz` (4-column synthetic banking datasets, all 14 built-in rules active):
+Measured on `Intel Core i7-7820HQ @ 2.90 GHz` (synthetic banking datasets, all 14 built-in rules active):
 
-| Command | Rows | Input size | Median time | Throughput | Peak RAM (OS) |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| `piism scan` (CSV) | 100,000 | 6.7 MB | `0.86s` | `115,768 rows/s` | `16.4 MB` |
-| `piism scan` (CSV) | 1,000,000 | 66.7 MB | `9.23s` | `108,363 rows/s` | `31.6 MB` |
-| `piism scan` (Parquet) | 1,000,000 | 64.8 MB | `10.61s` | `94,227 rows/s` | `39.1 MB` |
-| `piism mask --mode hmac` (Parquet) | 1,000,000 | 64.8 MB | `10.18s` | `98,278 rows/s` | `29.1 MB` |
+- **4-column datasets (`v0.7.0`, median of 3 runs):** `100K CSV` in `0.86s` (`115K rows/s`, `16.4 MB` peak RAM), `1M CSV` in `9.23s` (`108K rows/s`, `31.6 MB` peak RAM), `1M Parquet` scan in `10.61s` (`94K rows/s`, `39.1 MB` peak RAM), `1M Parquet` HMAC mask in `10.18s` (`98K rows/s`, `29.1 MB` peak RAM).
+- **6-column Snappy-compressed datasets (`v0.9.0`, 100% PII = 2M masked tokens):** `100K CSV` scan in `1.93s` (`51.9K rows/s`, `17.0 MB` peak RAM), `1M CSV` scan in `26.3s` (`38.0K rows/s`, `34.7 MB` peak RAM), `1M Parquet` Snappy HMAC mask in `33.7s` (`41.4 MB` peak RAM, `19.5 MB` Snappy output, `0.19s` PyArrow read).
 
 Full benchmark methodology, Go microbenchmark allocations (`B/op`), Parquet 50K row-group size/read measurements, HTTP Range/ETag tests, fuzz runs, and the 200-case synthetic baseline dataset are documented in [docs/BENCHMARKS.md](docs/BENCHMARKS.md) and [docs/eval/](docs/eval/).
 

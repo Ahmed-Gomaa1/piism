@@ -153,6 +153,7 @@ func ScanTargets(ctx context.Context, targets []string, eng *detector.Engine, op
 	}
 
 	combined := Report{Matches: []Match{}}
+	maxCap := effectiveMaxMatches(opts)
 
 	if len(localTargets) > 0 {
 		files, err := CollectFiles(localTargets)
@@ -163,7 +164,7 @@ func ScanTargets(ctx context.Context, targets []string, eng *detector.Engine, op
 		if err != nil {
 			return combined, err
 		}
-		mergeReport(&combined, rep)
+		mergeReport(&combined, rep, maxCap)
 	}
 
 	for _, uri := range remoteURIs {
@@ -171,7 +172,7 @@ func ScanTargets(ctx context.Context, targets []string, eng *detector.Engine, op
 		if err != nil {
 			return combined, err
 		}
-		mergeReport(&combined, rep)
+		mergeReport(&combined, rep, maxCap)
 	}
 
 	for _, dbURI := range dbURIs {
@@ -179,7 +180,7 @@ func ScanTargets(ctx context.Context, targets []string, eng *detector.Engine, op
 		if err != nil {
 			return combined, err
 		}
-		mergeReport(&combined, rep)
+		mergeReport(&combined, rep, maxCap)
 	}
 
 	finalizeReport(&combined, start)
@@ -377,13 +378,28 @@ func ScanFiles(files []string, eng *detector.Engine, opts Options) (Report, erro
 	}()
 
 	var firstErr error
-	maxCap := effectiveMaxMatches(opts)
-	colSet := make(map[string]bool)
+	var collected []fileResult
 	for res := range results {
-		if res.err != nil && firstErr == nil {
-			firstErr = fmt.Errorf("scanning %s: %w", res.path, res.err)
+		if res.err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("scanning %s: %w", res.path, res.err)
+			}
 			continue
 		}
+		collected = append(collected, res)
+	}
+	if firstErr != nil {
+		return report, firstErr
+	}
+
+	// Sort per-file results by path before applying MaxMatches cap so truncation is 100% deterministic.
+	sort.Slice(collected, func(i, j int) bool {
+		return collected[i].path < collected[j].path
+	})
+
+	maxCap := effectiveMaxMatches(opts)
+	colSet := make(map[string]bool)
+	for _, res := range collected {
 		report.FilesScanned++
 		report.RowsScanned += res.rows
 		report.TotalMatches += res.totalMatches
@@ -409,10 +425,6 @@ func ScanFiles(files []string, eng *detector.Engine, opts Options) (Report, erro
 				report.Truncated = true
 			}
 		}
-	}
-
-	if firstErr != nil {
-		return report, firstErr
 	}
 
 	report.ObservedColumns = mapKeysSorted(colSet)
@@ -474,6 +486,18 @@ func scanSingleFile(path string, eng *detector.Engine, opts Options) streamScanR
 		defer gz.Close()
 		r = gz
 		logicalName = path[:len(path)-3]
+		if reader.DetectFormat(opts.Format, logicalName) == "parquet" {
+			data, readErr := io.ReadAll(r)
+			if readErr != nil {
+				return streamScanResult{err: fmt.Errorf("reading gzipped parquet: %w", readErr)}
+			}
+			ps, pErr := reader.OpenParquetReaderAt(bytes.NewReader(data), int64(len(data)))
+			if pErr != nil {
+				return streamScanResult{err: pErr}
+			}
+			defer ps.Close()
+			return scanRecordStream(ps, path, eng, opts)
+		}
 	}
 
 	return scanStream(r, path, logicalName, eng, opts)
@@ -510,7 +534,8 @@ func scanRecordStream(stream reader.Stream, label string, eng *detector.Engine, 
 		// Capture column headers from early rows (handles nested JSON keys without scanning 1M map inserts).
 		if out.rows <= 50 {
 			for _, f := range rec.Fields {
-				if f.Column != "" && f.Column != "line" && f.Column != "$raw" && !strings.HasSuffix(f.Column, ".$key") {
+				if f.Column != "" && f.Column != "line" && f.Column != "$raw" &&
+					!strings.HasSuffix(f.Column, ".$key") && f.Column != "$key" && !strings.Contains(f.Column, "<key>") {
 					colSet[f.Column] = true
 				}
 			}
@@ -565,7 +590,7 @@ func scanRecord(rec reader.Record, label string, eng *detector.Engine, opts Opti
 	return out
 }
 
-func mergeReport(dst *Report, src Report) {
+func mergeReport(dst *Report, src Report, maxCap int) {
 	dst.FilesScanned += src.FilesScanned
 	dst.RowsScanned += src.RowsScanned
 	dst.TotalMatches += src.TotalMatches
@@ -576,7 +601,21 @@ func mergeReport(dst *Report, src Report) {
 	if src.WorkersUsed > dst.WorkersUsed {
 		dst.WorkersUsed = src.WorkersUsed
 	}
-	dst.Matches = append(dst.Matches, src.Matches...)
+	if maxCap < 0 {
+		dst.Matches = append(dst.Matches, src.Matches...)
+	} else {
+		rem := maxCap - len(dst.Matches)
+		if rem > 0 {
+			if len(src.Matches) <= rem {
+				dst.Matches = append(dst.Matches, src.Matches...)
+			} else {
+				dst.Matches = append(dst.Matches, src.Matches[:rem]...)
+				dst.Truncated = true
+			}
+		} else if len(src.Matches) > 0 {
+			dst.Truncated = true
+		}
+	}
 	if len(src.ObservedColumns) > 0 {
 		colSet := make(map[string]bool, len(dst.ObservedColumns)+len(src.ObservedColumns))
 		for _, c := range dst.ObservedColumns {

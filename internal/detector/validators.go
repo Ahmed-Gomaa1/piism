@@ -163,6 +163,36 @@ func IsValidLuhn(raw string) bool {
 	return sum%10 == 0
 }
 
+// TrimIBANSpan trims a grouped IBAN regex candidate down to its exact official ISO 13616
+// country length when a trailing word/amount (e.g. " 500" or " PAID") was greedily attached.
+func TrimIBANSpan(raw string) string {
+	if len(raw) < 15 {
+		return raw
+	}
+	country := strings.ToUpper(raw[:2])
+	expectedLen, ok := ibanCountryLengths[country]
+	if !ok {
+		return raw
+	}
+	alnum := 0
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c == ' ' || c == '-' {
+			continue
+		}
+		alnum++
+		if alnum == expectedLen {
+			end := i + 1
+			// Only trim at the exact end of a group/token (not mid-word like "...7519XYZ").
+			if end == len(raw) || raw[end] == ' ' || raw[end] == '-' {
+				return raw[:end]
+			}
+			return raw
+		}
+	}
+	return raw
+}
+
 // IsValidIBAN verifies an International Bank Account Number using:
 //  1. Official country length check (EU + UK + MENA).
 //  2. ISO 7064 MOD-97 checksum computed in O(N) time with 0 heap allocations.
@@ -425,7 +455,7 @@ var swiftAllAlphaHubs = map[string]bool{
 	// Egypt & MENA / GCC
 	"EGCX": true, "EGCA": true, "EGAL": true, // Cairo, Alexandria (NBEGEGCX, CIBEEGCX, BMISEGCX, ARABEGCA)
 	"SARI": true, "SAJE": true, "SAKH": true, // Riyadh, Jeddah, Khobar (RJHISARI, NCBKSAJE, SABBSAJE)
-	"AEAD": true, "AEAA": true, "AEDX": true, "AEDB": true, // Abu Dhabi, Dubai (EBILAEAD, NBADAEAA, ADIBAEAD)
+	"AEAD": true, "AEAA": true, "AEDX": true, "AEDB": true, "AEAK": true, "AEAS": true, // UAE (Abu Dhabi, Dubai, RAK, Sharjah)
 	"QAQA": true, "QADO": true, // Doha (QNBAQAQA)
 	"KWKW": true, // Kuwait (NBOKKWKW)
 	"BHBM": true, // Manama (BBKUBHBM)
@@ -434,20 +464,26 @@ var swiftAllAlphaHubs = map[string]bool{
 	"LBBE": true, "LBBX": true, // Beirut
 	"MAMC": true, "TNTT": true, // Casablanca, Tunis
 	// Europe, UK, US & Global Financial Centers
-	"DEFF": true, "DEMM": true, "DEBB": true, "DEHH": true, "DEDD": true, // Frankfurt, Munich, Berlin, Hamburg, Dusseldorf
+	"DEFF": true, "DEMM": true, "DEBB": true, "DEHH": true, "DEDD": true, "DEBE": true, "DEST": true,
 	"FRPP": true, "FRLY": true, // Paris, Lyon (BNPAFRPP, SOGEFRPP)
 	"CHZH": true, "CHZZ": true, "CHGG": true, "CHBB": true, // Zurich, Geneva, Basel (UBSWCHZH, CRESCHZZ)
 	"ESMM": true, "ESBB": true, // Madrid, Barcelona (BBVAESMM, BSCHESMM)
 	"ITMM": true, "ITRR": true, // Milan, Rome (BCITITMM, UNCRITMM)
 	"GBLO": true, "GBLL": true, // London all-alpha
-	"BEBB": true, "ATWW": true, "LULL": true, "PTPL": true, "IE2D": true,
+	"BEBB": true, "ATWW": true, "LULL": true, "PTPL": true,
 	"DKCC": true, "DKHH": true, "SESS": true, "NOKK": true, "FIHH": true, "PLPW": true,
 	"JPJT": true, "SGSS": true, "SGSG": true, "HKHH": true, "CNBJ": true, "CNSH": true,
 	"AUSY": true, "CATT": true, "CAMM": true, "TRIS": true, "INBB": true, "BRRJ": true, "BRSP": true,
 }
 
+// swiftUppercaseOnlyHubs lists hub suffixes that coincide with ordinary lowercase English word endings
+// (e.g. "reassess" -> SESS, "nonlegal" -> EGAL) and therefore require uppercase when 8 chars all-alpha.
+var swiftUppercaseOnlyHubs = map[string]bool{
+	"SESS": true, "EGAL": true,
+}
+
 // swiftNonBankPrefixes rejects common English/technical 4-letter prefixes that collide with
-// country + digit patterns (e.g. PRODUS20, TESTDE21, PROCESS2026, ADDRESS2026).
+// country + digit patterns (e.g. PRODUS20, TESTDE21, PROCESS2026, BRANCH20, CREDIT24).
 var swiftNonBankPrefixes = map[string]bool{
 	"TEST": true, "PROD": true, "STAG": true, "DEMO": true, "FAKE": true, "MOCK": true, "TEMP": true,
 	"NULL": true, "NONE": true, "VOID": true, "USER": true, "AUTH": true, "DATA": true, "FILE": true,
@@ -466,6 +502,9 @@ var swiftNonBankPrefixes = map[string]bool{
 	"BUGS": true, "VERS": true, "RELS": true, "TAGS": true, "DEVS": true, "SERV": true, "CLNT": true,
 	"SYST": true, "STAT": true, "EXEC": true, "VIEW": true, "FORM": true, "PAGE": true, "MENU": true,
 	"CARD": true, "PLAN": true, "TIER": true, "STEP": true, "PART": true, "CASE": true, "MODE": true,
+	"BRAN": true, "CRED": true, "PROF": true, "COMM": true, "SUBM": true, "SEAR": true, "LAUN": true,
+	"SWIT": true, "ENCO": true, "DECO": true, "INSI": true, "CAMP": true, "TRAN": true, "BENE": true,
+	"EXPR": true,
 }
 
 func isUniformASCIICase(s string) bool {
@@ -536,6 +575,9 @@ func IsValidSWIFTBIC(raw string) bool {
 		if hasLocDigit {
 			return true
 		}
+		if swiftUppercaseOnlyHubs[s[4:8]] && trimmed != s {
+			return false
+		}
 		return swiftAllAlphaHubs[s[4:8]]
 	}
 
@@ -573,6 +615,9 @@ func IsLikelyDBSecretURI(raw string) bool {
 		return false
 	}
 	creds := rest[:atIdx]
+	if strings.Contains(creds, "@") || strings.Contains(creds, "?") || strings.Contains(creds, "://") {
+		return false
+	}
 	colonIdx := strings.Index(creds, ":")
 	if colonIdx < 0 {
 		return false
@@ -580,6 +625,19 @@ func IsLikelyDBSecretURI(raw string) bool {
 	pass := strings.TrimSpace(creds[colonIdx+1:])
 	if len(pass) < 3 {
 		return false
+	}
+	// Reject host:port/path?... misparsed as user:pass (e.g. "postgres://db.internal:5432/app?contact=alice@corp.com").
+	if slashIdx := strings.Index(pass, "/"); slashIdx >= 2 && slashIdx <= 5 {
+		allDigits := true
+		for i := 0; i < slashIdx; i++ {
+			if pass[i] < '0' || pass[i] > '9' {
+				allDigits = false
+				break
+			}
+		}
+		if allDigits {
+			return false
+		}
 	}
 	low := strings.ToLower(pass)
 	if dummyDBPasswords[low] {
@@ -651,13 +709,15 @@ var versionContextTokens = map[string]bool{
 }
 
 // IsLikelyPublicIPv4InContext rejects dotted software version strings (e.g. "Apache 2.4.58.1",
-// "Java 17.0.8.1", "v2.4.58.1") and SNMP/ASN.1 OIDs (e.g. "1.3.6.1.4.1") while keeping real IPs.
+// "Java 17.0.8.1", "v2.4.58.1") and SNMP/ASN.1 OIDs (e.g. "1.3.6.1.4.1") while keeping real IPs
+// (including sentence-final IPs like "185.199.108.153." and syslog prefixes like "nginx: 185.199.108.153").
 func IsLikelyPublicIPv4InContext(text string, start, end int, match string) bool {
-	// Reject part of a longer dotted chain (OID like 1.3.6.1.4.1 or 5-part version).
+	// Reject part of a longer dotted numeric chain (OID like 1.3.6.1.4.1 or 5-part version),
+	// while allowing a trailing sentence-ending period (e.g. "from 185.199.108.153.").
 	if start > 0 && text[start-1] == '.' {
 		return false
 	}
-	if end < len(text) && text[end] == '.' {
+	if end < len(text) && text[end] == '.' && end+1 < len(text) && text[end+1] >= '0' && text[end+1] <= '9' {
 		return false
 	}
 	// Reject "v1.2.3.4" / "V2.4.58.1".
@@ -671,8 +731,13 @@ func IsLikelyPublicIPv4InContext(text string, start, end int, match string) bool
 		return false
 	}
 	// Inspect the immediately preceding word token for software/version labels.
+	// A ':' separator (e.g. "nginx: 185.199.108.153") is treated as a log prefix unless the label is explicitly version/oid/mib/rfc.
 	i := start - 1
+	hasColonSep := false
 	for i >= 0 && (text[i] == ' ' || text[i] == '\t' || text[i] == '/' || text[i] == '=' || text[i] == ':' || text[i] == '-') {
+		if text[i] == ':' {
+			hasColonSep = true
+		}
 		i--
 	}
 	wordEnd := i + 1
@@ -682,6 +747,9 @@ func IsLikelyPublicIPv4InContext(text string, start, end int, match string) bool
 	if wordEnd > i+1 {
 		prevWord := strings.ToLower(text[i+1 : wordEnd])
 		if versionContextTokens[prevWord] {
+			if hasColonSep && prevWord != "version" && prevWord != "ver" && prevWord != "oid" && prevWord != "mib" && prevWord != "rfc" {
+				return true
+			}
 			return false
 		}
 	}

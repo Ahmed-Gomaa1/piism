@@ -96,7 +96,8 @@ func StreamPostgres(ctx context.Context, rawURI string, tables []string, sampleR
 func enforceReadOnlyPostgresURI(rawURI string) (string, error) {
 	u, err := url.Parse(strings.TrimSpace(rawURI))
 	if err != nil {
-		return "", fmt.Errorf("invalid postgres URI: %w", err)
+		// Never wrap raw *url.Error which embeds plaintext passwords (e.g. unescaped '%' in password).
+		return "", fmt.Errorf("invalid postgres URI %q", SanitizeURI(rawURI))
 	}
 	q := u.Query()
 	if strings.EqualFold(q.Get("default_transaction_read_only"), "off") ||

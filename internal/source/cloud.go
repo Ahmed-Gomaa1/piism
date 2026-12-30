@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -22,7 +23,7 @@ import (
 const rangeChunkSize = 64 * 1024
 
 // SanitizeURI redacts embedded passwords (user:***@host) and strips query tokens (?sig=..., ?X-Amz-Signature=...)
-// before a URI is written to piism.yaml, reports, SARIF, or stderr error messages.
+// before a URI is written to piism.yaml, reports, SARIF, or stderr error messages — even if the URI fails url.Parse.
 func SanitizeURI(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if !strings.Contains(trimmed, "://") {
@@ -30,10 +31,7 @@ func SanitizeURI(raw string) string {
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		if q := strings.Index(trimmed, "?"); q >= 0 {
-			return trimmed[:q]
-		}
-		return trimmed
+		return sanitizeMalformedURI(trimmed)
 	}
 	if u.User != nil {
 		if _, hasPass := u.User.Password(); hasPass {
@@ -43,6 +41,37 @@ func SanitizeURI(raw string) string {
 	u.RawQuery = ""
 	u.Fragment = ""
 	return u.String()
+}
+
+func sanitizeMalformedURI(raw string) string {
+	s := raw
+	if q := strings.IndexAny(s, "?#"); q >= 0 {
+		s = s[:q]
+	}
+	if scheme := strings.Index(s, "://"); scheme >= 0 {
+		rest := s[scheme+3:]
+		if at := strings.LastIndex(rest, "@"); at >= 0 {
+			creds := rest[:at]
+			if colon := strings.Index(creds, ":"); colon >= 0 {
+				s = s[:scheme+3] + creds[:colon+1] + "***" + rest[at:]
+			}
+		}
+	}
+	return s
+}
+
+func newStreamingHTTPClient() *http.Client {
+	return &http.Client{
+		Transport: &http.Transport{
+			DialContext: (&net.Dialer{
+				Timeout:   15 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			TLSHandshakeTimeout:   15 * time.Second,
+			ResponseHeaderTimeout: 30 * time.Second,
+			IdleConnTimeout:       90 * time.Second,
+		},
+	}
 }
 
 func sanitizeNetErr(err error) error {
@@ -78,7 +107,8 @@ func RemoteLogicalPath(rawURI string) string {
 // Azure Blob Storage (az://), or direct HTTP(S) presigned URLs without heavy cloud SDKs.
 // Returns the open body stream and the logical filename (used for format auto-detection).
 func OpenRemote(ctx context.Context, rawURI string) (io.ReadCloser, string, error) {
-	client := &http.Client{Timeout: 60 * time.Second}
+	// Use dial/header timeouts without a whole-body deadline so large streaming cloud scans (>60s) succeed.
+	client := newStreamingHTTPClient()
 	req, logicalName, err := buildRemoteRequest(ctx, http.MethodGet, rawURI)
 	if err != nil {
 		return nil, "", err
@@ -334,7 +364,7 @@ func (r *RemoteRangeReader) ReadAt(p []byte, off int64) (int, error) {
 func buildRemoteRequest(ctx context.Context, method string, rawURI string) (*http.Request, string, error) {
 	u, err := url.Parse(strings.TrimSpace(rawURI))
 	if err != nil {
-		return nil, "", fmt.Errorf("invalid remote URI %q: %w", rawURI, err)
+		return nil, "", fmt.Errorf("invalid remote URI %q", SanitizeURI(rawURI))
 	}
 
 	switch strings.ToLower(u.Scheme) {
@@ -375,7 +405,7 @@ func buildS3Request(ctx context.Context, method string, u *url.URL) (*http.Reque
 	bucket := u.Host
 	key := strings.TrimPrefix(u.Path, "/")
 	if bucket == "" || key == "" {
-		return nil, "", fmt.Errorf("invalid S3 URI %q (expected s3://bucket/path/to/file)", u.String())
+		return nil, "", fmt.Errorf("invalid S3 URI %q (expected s3://bucket/path/to/file)", SanitizeURI(u.String()))
 	}
 
 	region := os.Getenv("AWS_REGION")
@@ -541,7 +571,7 @@ func buildGCSRequest(ctx context.Context, method string, u *url.URL) (*http.Requ
 	bucket := u.Host
 	obj := strings.TrimPrefix(u.Path, "/")
 	if bucket == "" || obj == "" {
-		return nil, "", fmt.Errorf("invalid GCS URI %q (expected gs://bucket/path/to/object)", u.String())
+		return nil, "", fmt.Errorf("invalid GCS URI %q (expected gs://bucket/path/to/object)", SanitizeURI(u.String()))
 	}
 
 	base := strings.TrimRight(os.Getenv("GCS_ENDPOINT_URL"), "/")

@@ -121,4 +121,29 @@ func TestV09CLICriticalInPlaceMaskGzipOutputAndReports(t *testing.T) {
 	if strings.Contains(sarifStr, `C:\\data\\audit.csv`) {
 		t.Errorf("Medium SARIF: expected forward slashes in artifact URI, got:\n%s", sarifStr)
 	}
+
+	// 5. Round-2 H1: Sensitive JSON map keys MUST NEVER leak raw secrets into Match.Column or ObservedColumns.
+	secretJSONL := filepath.Join(tmp, "secret_keys.jsonl")
+	if err := os.WriteFile(secretJSONL, []byte(`{"sk_live_9fK2mQp8xL4vN7wR3zT6":{"owner":"ops"},"ahmed@nbk.com":{"note":"ok"}}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var scanJSON bytes.Buffer
+	errBuf.Reset()
+	code = runScan([]string{"--json", secretJSONL}, strings.NewReader(""), &scanJSON, &errBuf)
+	if code != 1 {
+		t.Fatalf("H1: expected exit 1 on secret JSON keys, got %d (%s)", code, errBuf.String())
+	}
+	if strings.Contains(scanJSON.String(), "sk_live_9fK2mQp8xL4vN7wR3zT6") || strings.Contains(scanJSON.String(), "ahmed@nbk.com") {
+		t.Errorf("H1: raw JSON map key secret/email leaked into --json report:\n%s", scanJSON.String())
+	}
+
+	// 6. Round-2 H2: Malformed Postgres password with '%' MUST NOT leak plaintext password to stderr.
+	errBuf.Reset()
+	code = runInit([]string{"--from-scan", "postgres://admin:S3cr3t%2@db.prod:5432/core", "-o", filepath.Join(tmp, "p.yaml")}, &out, &errBuf)
+	if code != 2 {
+		t.Fatalf("H2: expected exit 2 on malformed postgres URI, got %d", code)
+	}
+	if strings.Contains(errBuf.String(), "S3cr3t%2") {
+		t.Errorf("H2: plaintext password leaked in stderr on malformed URI: %s", errBuf.String())
+	}
 }

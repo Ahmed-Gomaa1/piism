@@ -19,12 +19,12 @@ func TestV09MaskerHardeningPEMPhonesJSONParquetAndPolicy(t *testing.T) {
 	}
 
 	// 1. C2: Multi-line PEM key in raw text stream must leave ZERO Base64 body lines behind.
-	pemText := "log start\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA7VJTUt9Us8cKjMzEfYyjiWA4R4/M2bS1\nSECOND_LINE_OF_SECRET_KEY_BODY_SHOULD_VANISH\n-----END RSA PRIVATE KEY-----\nlog end\n"
+	pemText := "log start\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA7VJTUt9Us8cKjMzEfYyjiWA4R4/M2bS1\nbW9ja1NlY29uZExpbmVPZlNlY3JldEtleUJvZHlTaG91bGRWYW5pc2g=\n-----END RSA PRIVATE KEY-----\nlog end\n"
 	var textOut bytes.Buffer
 	if _, err := m.MaskText(strings.NewReader(pemText), &textOut); err != nil {
 		t.Fatalf("MaskText PEM failed: %v", err)
 	}
-	if strings.Contains(textOut.String(), "MIIEpAIBAAKCAQEA") || strings.Contains(textOut.String(), "SECOND_LINE_OF_SECRET_KEY_BODY") {
+	if strings.Contains(textOut.String(), "MIIEpAIBAAKCAQEA") || strings.Contains(textOut.String(), "bW9ja1NlY29uZExpbmV") {
 		t.Errorf("C2: PEM body leaked in MaskText output:\n%s", textOut.String())
 	}
 	if !strings.Contains(textOut.String(), "log start") || !strings.Contains(textOut.String(), "log end") {
@@ -162,5 +162,47 @@ ignore_patterns:
 	}
 	if !strings.Contains(tsvOut.String(), "id\temail\n") || !strings.Contains(tsvOut.String(), "\tu_") {
 		t.Errorf("Medium TSV: expected tab-delimited output, got %q", tsvOut.String())
+	}
+
+	// 7. Round-2 C1: Unclosed PEM header in logs MUST NOT delete remaining lines,
+	//    --exclude PII012 MUST preserve PEM body & footer, and distinct PEM keys produce distinct HMACs.
+	unclosedLog := "line1\nERROR rejected -----BEGIN RSA PRIVATE KEY-----\nnormal log line 3\nnormal log line 4\n"
+	var unclosedOut bytes.Buffer
+	if _, err := m.MaskText(strings.NewReader(unclosedLog), &unclosedOut); err != nil {
+		t.Fatalf("MaskText unclosed PEM failed: %v", err)
+	}
+	if !strings.Contains(unclosedOut.String(), "normal log line 3") || !strings.Contains(unclosedOut.String(), "normal log line 4") {
+		t.Errorf("C1: unclosed PEM header deleted subsequent log lines:\n%s", unclosedOut.String())
+	}
+
+	engNoPEM := detector.NewEngine(nil, []string{"PII012"})
+	mNoPEM, _ := New(engNoPEM, ModeHMAC, "v09-hardening-secret-key")
+	fullPEM := "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA7V5k9pQ2x8L4mN1rT6wY0zA3bC5dE7fG9\n-----END RSA PRIVATE KEY-----\n"
+	var noPEMOut bytes.Buffer
+	if _, err := mNoPEM.MaskText(strings.NewReader(fullPEM), &noPEMOut); err != nil {
+		t.Fatalf("MaskText --exclude PII012 failed: %v", err)
+	}
+	if noPEMOut.String() != fullPEM {
+		t.Errorf("C1: --exclude PII012 altered/deleted PEM block:\ngot:  %q\nwant: %q", noPEMOut.String(), fullPEM)
+	}
+
+	twoKeys := "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAONE1111111111111111==\n-----END RSA PRIVATE KEY-----\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEATWO2222222222222222==\n-----END RSA PRIVATE KEY-----\n"
+	var twoKeysOut bytes.Buffer
+	if _, err := m.MaskText(strings.NewReader(twoKeys), &twoKeysOut); err != nil {
+		t.Fatalf("MaskText two keys failed: %v", err)
+	}
+	tokLines := strings.Split(strings.TrimSpace(twoKeysOut.String()), "\n")
+	if len(tokLines) != 2 || tokLines[0] == tokLines[1] {
+		t.Errorf("C1: distinct PEM keys must yield distinct HMAC tokens, got: %v", tokLines)
+	}
+
+	// 8. Round-2 M2: MaskJSONL redact key collision must preserve BOTH records deterministically.
+	mRedact, _ := New(eng, ModeRedact, "")
+	var colOut bytes.Buffer
+	if _, err := mRedact.MaskJSONL(strings.NewReader(`{"alice@bank.com":{"bal":100},"bob@bank.com":{"bal":5000}}`+"\n"), &colOut); err != nil {
+		t.Fatalf("MaskJSONL collision failed: %v", err)
+	}
+	if !strings.Contains(colOut.String(), `"bal":100`) || !strings.Contains(colOut.String(), `"bal":5000`) {
+		t.Errorf("M2: JSON map key collision dropped a record: %s", colOut.String())
 	}
 }
