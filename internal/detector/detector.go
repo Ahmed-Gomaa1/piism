@@ -153,10 +153,22 @@ func NewEngineWithCustom(onlyIDs []string, excludeIDs []string, customRules []Ru
 				// Skip already-pseudonymized placeholder domains so re-scanning is idempotent.
 				return !strings.HasSuffix(low, ".invalid") && !strings.HasSuffix(low, "@example.com")
 			},
-			ValidateContext: func(text string, _ int, end int, match string) bool {
+			ValidateContext: func(text string, start int, end int, match string) bool {
 				// Skip Git SSH remote syntax like "git@github.com:org/repo.git".
 				if end < len(text) && text[end] == ':' && strings.HasPrefix(strings.ToLower(match), "git@") {
 					return false
+				}
+				// Skip credentials inside a DB/URL authority like "mongodb+srv://user:password@host/db"
+				// so dummy DB passwords aren't masked as emails and turned into non-dummy PII013 leaks.
+				if start > 0 && text[start-1] == ':' {
+					winStart := start - 64
+					if winStart < 0 {
+						winStart = 0
+					}
+					prefix := text[winStart:start]
+					if idx := strings.LastIndex(prefix, "://"); idx >= 0 && !strings.ContainsAny(prefix[idx+3:], " \t\r\n\"'<>") {
+						return false
+					}
 				}
 				return true
 			},
@@ -181,16 +193,24 @@ func NewEngineWithCustom(onlyIDs []string, excludeIDs []string, customRules []Ru
 			// International E.164 (+20/+44/+965/+974/+1/... or 00..., incl. +20 (0)10 and +1 (555) 234-5678) OR local Egyptian mobile.
 			Pattern:  regexp.MustCompile(`(?:\B\+(?:20|44|49|33|31|34|39|966|971|965|974|1)[ -]?(?:\(0\)[ -]?|\(\d{3}\)[ -]?)?(?:\d[ -]?){6,12}\d|\b00(?:20|44|49|33|31|34|39|966|971|965|974|1)[ -]?(?:\(0\)[ -]?)?[1-9](?:[ -]?\d){7,11}|\b01[0125](?:[ -]?\d{4}[ -]?\d{4}|\d[ -]?\d{3}[ -]?\d{4}|\d{8}))\b`),
 			Validate: IsValidPhoneNumber,
-			ValidateContext: func(text string, start, _ int, match string) bool {
+			ValidateContext: func(text string, start, end int, match string) bool {
 				// Reject fractional decimal numbers (e.g. "0.01176470588" from 1/85).
 				if start > 0 && text[start-1] == '.' {
 					return false
 				}
-				// Avoid matching "0044 ..." or "0044-..." chunks inside grouped invalid IBANs/account numbers.
-				if strings.HasPrefix(match, "00") && start >= 2 && (text[start-1] == ' ' || text[start-1] == '-') {
-					prev := text[start-2]
-					if prev >= '0' && prev <= '9' {
-						return false
+				// Avoid matching "00xx-..." substrings inside UUIDs (e.g. "a1b2-0034-4303-8417-...") or grouped invalid IBANs.
+				if strings.HasPrefix(match, "00") {
+					if start >= 2 && (text[start-1] == ' ' || text[start-1] == '-') {
+						prev := text[start-2]
+						if (prev >= '0' && prev <= '9') || (prev >= 'a' && prev <= 'f') || (prev >= 'A' && prev <= 'F') {
+							return false
+						}
+					}
+					if end+1 < len(text) && text[end] == '-' {
+						next := text[end+1]
+						if (next >= '0' && next <= '9') || (next >= 'a' && next <= 'f') || (next >= 'A' && next <= 'F') {
+							return false
+						}
 					}
 				}
 				return true

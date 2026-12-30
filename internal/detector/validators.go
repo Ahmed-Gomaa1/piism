@@ -408,9 +408,18 @@ func IsLikelyRealSecret(token string, minEntropy float64) bool {
 }
 
 // IsValidUKNINO validates a UK National Insurance Number (HMRC specification):
-// 2 letters + 6 digits + 1 suffix letter (A, B, C, or D), optional spaces.
+// 2 letters + 6 digits + 1 suffix letter (A, B, C, or D), uniform case & spacing.
 func IsValidUKNINO(raw string) bool {
-	s := strings.ToUpper(strings.ReplaceAll(strings.ReplaceAll(raw, " ", ""), "-", ""))
+	trimmed := strings.TrimSpace(raw)
+	// Require uniform ASCII case (rejects mixed-case genetics SNP IDs like "rs123456 A").
+	if !isUniformASCIICase(trimmed) {
+		return false
+	}
+	// Reject inconsistent single-dash formats like "mb123456-a" (valid forms are continuous 9-char or 5-part spaced/hyphenated).
+	if strings.ContainsAny(trimmed, " -") && len(trimmed) != 13 {
+		return false
+	}
+	s := strings.ToUpper(strings.ReplaceAll(strings.ReplaceAll(trimmed, " ", ""), "-", ""))
 	if len(s) != 9 {
 		return false
 	}
@@ -641,12 +650,19 @@ func IsValidSWIFTBIC(raw string) bool {
 		}
 	}
 
+	isLower := trimmed != s
+
 	if len(s) == 8 {
+		if isLower {
+			// Lowercase 8-char alphanumeric words ("welcome3", "oxalate1", "proxies4", "margins4") are almost
+			// always code identifiers or prose; allow lowercase ONLY for unambiguous MENA/GCC banking hubs.
+			if hasLocDigit {
+				return false
+			}
+			return swiftLowercaseSafeHubs[s[4:8]]
+		}
 		if hasLocDigit {
 			return true
-		}
-		if trimmed != s {
-			return swiftLowercaseSafeHubs[s[4:8]]
 		}
 		return swiftAllAlphaHubs[s[4:8]]
 	}
@@ -662,7 +678,13 @@ func IsValidSWIFTBIC(raw string) bool {
 		}
 	}
 
-	// 11-char BIC: accept primary office "XXX", known hub + branch, or alphanumeric location/branch.
+	if isLower {
+		// Lowercase 11-char BICs (e.g. "deutdeff500", "nbegegcxxxx"): require explicit "XXX" primary office
+		// or a known financial hub in positions 4..7 so lowercase identifiers like "countries10" never FP.
+		return strings.HasSuffix(s, "XXX") || swiftAllAlphaHubs[s[4:8]]
+	}
+
+	// 11-char uppercase BIC: accept primary office "XXX", known hub + branch, or alphanumeric location/branch.
 	return strings.HasSuffix(s, "XXX") || hasLocDigit || hasBranchDigit
 }
 
@@ -711,6 +733,11 @@ func IsLikelyDBSecretURI(raw string) bool {
 	}
 	low := strings.ToLower(pass)
 	if dummyDBPasswords[low] {
+		return false
+	}
+	// Skip already-pseudonymized placeholder domains or HMAC tokens for idempotent rescans.
+	hostPart := strings.ToLower(rest[atIdx+1:])
+	if strings.HasPrefix(hostPart, "anon.invalid") || strings.Contains(hostPart, ".invalid/") {
 		return false
 	}
 	if strings.Contains(pass, "${") || strings.Contains(pass, "{{") || (strings.HasPrefix(pass, "<") && strings.HasSuffix(pass, ">")) {
@@ -762,6 +789,13 @@ func IsPublicIPv4(raw string) bool {
 		(v4[0] == 198 && v4[1] == 51 && v4[2] == 100) ||
 		(v4[0] == 203 && v4[1] == 0 && v4[2] == 113) {
 		return false
+	}
+	// Reject 4-part small-integer dotted sequences (all 4 octets <= 15, e.g. clause numbers "7.8.9.10",
+	// software versions "2.0.0.1", medical indices "6.3.4.5") except famous public DNS servers.
+	if v4[0] <= 15 && v4[1] <= 15 && v4[2] <= 15 && v4[3] <= 15 {
+		if raw != "1.1.1.1" && raw != "8.8.8.8" && raw != "8.8.4.4" && raw != "9.9.9.9" {
+			return false
+		}
 	}
 	return true
 }

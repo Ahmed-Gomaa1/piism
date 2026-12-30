@@ -170,6 +170,11 @@ func TestV09AdversarialPrecisionAndRecallHardening(t *testing.T) {
 		"ratio 1/85 = 0.01176470588 rounded",                     // Floating-point decimal mimicking 011 phone
 		"timestamp 20211012113022 archived",                      // 14-digit YYYYMMDDHHMMSS mimicking 1902 Egyptian NID
 		"broadest grandest immodest dimitris lebedeff in emails", // Lowercase prose/surname SWIFT hubs
+		"mongodb+srv://username:password@cluster0.mongodb.net/db", // Dummy DB password must NOT trigger email PII003
+		"welcome3 oxalate1 countries10 proxies4 margins4",        // Lowercase code/medical identifiers must NOT trigger SWIFT
+		"uuid a1b2c3d4-0034-4303-8417-9f8e7d6c5b4a",              // UUID chunk must NOT trigger 0034 phone
+		"clause 7.8.9.10 version 2.0.0.1 index 6.3.4.5",          // Small-int dotted clauses/versions must NOT trigger IPv4
+		"genetics rs123456 A and code mb123456-a",                // SNP ID and dashed lowercase code must NOT trigger UK NINO
 	}
 	for _, s := range realWorldFPs {
 		if f := eng.Scan(s); len(f) != 0 {
