@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"path/filepath"
+	"strings"
 
 	"github.com/Ahmed-Gomaa1/piism/internal/detector"
 	"github.com/Ahmed-Gomaa1/piism/internal/engine"
@@ -102,7 +102,7 @@ func WriteSARIF(w io.Writer, version string, rules []detector.Rule, rep engine.R
 			Locations: []sarifLocation{
 				{
 					PhysicalLocation: sarifPhysicalLocation{
-						ArtifactLocation: sarifArtifactLocation{URI: filepath.ToSlash(m.File)},
+						ArtifactLocation: sarifArtifactLocation{URI: strings.ReplaceAll(m.File, "\\", "/")},
 						Region:           sarifRegion{StartLine: line},
 					},
 				},
