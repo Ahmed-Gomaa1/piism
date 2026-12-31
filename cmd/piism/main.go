@@ -23,7 +23,7 @@ import (
 	"github.com/Ahmed-Gomaa1/piism/internal/source"
 )
 
-const version = "0.9.0"
+const version = "0.9.1"
 
 func main() {
 	if len(os.Args) < 2 {
