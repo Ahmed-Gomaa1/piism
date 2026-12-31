@@ -118,13 +118,8 @@ func NewEngineWithCustom(onlyIDs []string, excludeIDs []string, customRules []Ru
 			// Matches 13-19 digit card numbers optionally grouped by spaces or hyphens (always ends on a digit).
 			Pattern:  regexp.MustCompile(`\b\d(?:[ -]?\d){12,18}\b`),
 			Validate: IsValidCardPAN,
-			ValidateContext: func(text string, start, _ int, _ string) bool {
-				// Reject negative signed 64-bit IDs (e.g. Hadoop HDFS "blk_-4980916519894289629", "id=-498...")
-				// and underscore-prefixed technical identifiers.
-				if start > 0 && (text[start-1] == '-' || text[start-1] == '_') {
-					return false
-				}
-				return true
+			ValidateContext: func(text string, start, end int, _ string) bool {
+				return !isFloatOrSignedIDContext(text, start, end)
 			},
 			preCheck: func(_ string, st *textStats) bool { return st.digits >= 13 },
 		},
@@ -182,7 +177,10 @@ func NewEngineWithCustom(onlyIDs []string, excludeIDs []string, customRules []Ru
 			Priority:   100, // Beats 14-digit Diners Club PAN when DOB + governorate code are valid
 			Pattern:    regexp.MustCompile(`\b[23]\d{13}\b`),
 			Validate:   IsValidEgyptianNID,
-			preCheck:   func(_ string, st *textStats) bool { return st.digits >= 14 && st.has2or3 },
+			ValidateContext: func(text string, start, end int, _ string) bool {
+				return !isFloatOrSignedIDContext(text, start, end)
+			},
+			preCheck: func(_ string, st *textStats) bool { return st.digits >= 14 && st.has2or3 },
 		},
 		{
 			ID:         "PII005",
@@ -530,4 +528,43 @@ func (e *Engine) scan(text string, usePreCheck bool) []Finding {
 		return accepted[i].Start < accepted[j].Start
 	})
 	return accepted
+}
+
+// isFloatOrSignedIDContext reports whether a numeric candidate at text[start:end] is actually
+// part of a negative signed integer ID (e.g. "blk_-4980916519894289629"), an underscore-prefixed
+// identifier, or an IEEE-754 floating-point number (e.g. "2.2447565680208807", "-14.27602052598771",
+// "0.5024955868721008", "2447565680208807e-05"), while preserving sentence-final punctuation.
+func isFloatOrSignedIDContext(text string, start, end int) bool {
+	if start > 0 {
+		prev := text[start-1]
+		if prev == '-' || prev == '_' {
+			return true
+		}
+		// Reject fractional digits immediately after a decimal point ("2.2447...", "0.5024...", ".4140..."),
+		// while still allowing a missing-space sentence boundary like "Card.4532-0151-1283-0366".
+		if prev == '.' {
+			if start == 1 {
+				return true
+			}
+			p2 := text[start-2]
+			if (p2 >= '0' && p2 <= '9') || p2 == '-' || p2 == '+' || p2 == ' ' || p2 == '\t' || p2 == '(' || p2 == '[' || p2 == ':' || p2 == '=' || p2 == ',' {
+				return true
+			}
+		}
+	}
+	if end < len(text) {
+		next := text[end]
+		// Reject integer part of a decimal float ("4532015112830366.75"), while allowing sentence-final "4532-0151-1283-0366."
+		if next == '.' && end+1 < len(text) && text[end+1] >= '0' && text[end+1] <= '9' {
+			return true
+		}
+		// Reject scientific notation ("2447565680208807e-05" or "2447565680208807E+12")
+		if (next == 'e' || next == 'E') && end+1 < len(text) {
+			n2 := text[end+1]
+			if n2 == '+' || n2 == '-' || (n2 >= '0' && n2 <= '9') {
+				return true
+			}
+		}
+	}
+	return false
 }

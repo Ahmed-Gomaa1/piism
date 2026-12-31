@@ -175,10 +175,22 @@ func TestV09AdversarialPrecisionAndRecallHardening(t *testing.T) {
 		"uuid a1b2c3d4-0034-4303-8417-9f8e7d6c5b4a",              // UUID chunk must NOT trigger 0034 phone
 		"clause 7.8.9.10 version 2.0.0.1 index 6.3.4.5",          // Small-int dotted clauses/versions must NOT trigger IPv4
 		"genetics rs123456 A and code mb123456-a",                // SNP ID and dashed lowercase code must NOT trigger UK NINO
+		"plate_z=2.2447565680208807 ax=-14.27602052598771",       // IEEE-754 float64 fractional digits must NOT trigger PII001/PII004
+		"score: 0.5024955868721008 bbox 0.2558139534883721",      // ML softmax score & YOLO bbox floats must NOT trigger PII001
+		"scientific 2447565680208807e-05 and 4532015112830366.5", // Scientific/decimal floats must NOT trigger PII001
+		"clandestine and reassessing executive orders",           // 11-char lowercase prose matching DEST/SESS hubs must NOT trigger PII011
 	}
 	for _, s := range realWorldFPs {
 		if f := eng.Scan(s); len(f) != 0 {
 			t.Errorf("Real-world public audit FP still firing on %q: %+v", s, f)
 		}
+	}
+
+	// Ensure sentence-final card PAN & Egyptian NID still match despite trailing period.
+	if f := eng.Scan("Paid with 4532-0151-1283-0366."); len(f) != 1 || f[0].RuleID != "PII001" {
+		t.Errorf("v0.9.2: sentence-final card PAN must still match, got %+v", f)
+	}
+	if f := eng.Scan("NID is 29508201701234."); len(f) != 1 || f[0].RuleID != "PII004" {
+		t.Errorf("v0.9.2: sentence-final Egyptian NID must still match, got %+v", f)
 	}
 }

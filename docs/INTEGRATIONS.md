@@ -20,7 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: Ahmed-Gomaa1/piism@v0.9.1
+      - uses: Ahmed-Gomaa1/piism@v0.9.2
         with:
           path: ./data
           sarif: piism.sarif
@@ -46,7 +46,7 @@ Add to `.pre-commit-config.yaml` (requires Go 1.26+ locally; `pre-commit` builds
 ```yaml
 repos:
   - repo: https://github.com/Ahmed-Gomaa1/piism
-    rev: v0.9.1
+    rev: v0.9.2
     hooks:
       - id: piism-scan
         # Optional: pass policy or rule filters
@@ -99,7 +99,7 @@ Two common touchpoints in a `dbt` repository:
 1. **Block raw PII in `seeds/` during CI:**
    Point the GitHub Action or `pre-commit` hook at `seeds/` so no developer commits real customer rows into Git:
    ```yaml
-   - uses: Ahmed-Gomaa1/piism@v0.9.1
+   - uses: Ahmed-Gomaa1/piism@v0.9.2
      with:
        path: ./seeds
    ```

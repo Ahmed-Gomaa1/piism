@@ -679,9 +679,10 @@ func IsValidSWIFTBIC(raw string) bool {
 	}
 
 	if isLower {
-		// Lowercase 11-char BICs (e.g. "deutdeff500", "nbegegcxxxx"): require explicit "XXX" primary office
-		// or a known financial hub in positions 4..7 so lowercase identifiers like "countries10" never FP.
-		return strings.HasSuffix(s, "XXX") || swiftAllAlphaHubs[s[4:8]]
+		// Lowercase 11-char BICs (e.g. "deutdeff500", "nbegegcxxxx"): require explicit "XXX" primary office,
+		// a known hub with numeric branch digits, or an unambiguous MENA/GCC hub so 11-letter lowercase English
+		// words like "clandestine" (DEST) and "reassessing" (SESS) never false-positive.
+		return strings.HasSuffix(s, "XXX") || (swiftAllAlphaHubs[s[4:8]] && (hasBranchDigit || swiftLowercaseSafeHubs[s[4:8]]))
 	}
 
 	// 11-char uppercase BIC: accept primary office "XXX", known hub + branch, or alphanumeric location/branch.

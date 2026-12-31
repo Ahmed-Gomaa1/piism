@@ -168,7 +168,7 @@ custom_rules:
 Drop `piism` into any pull request workflow (downloads the SHA-256 verified release binary, writes a Markdown summary to `$GITHUB_STEP_SUMMARY`, and optionally uploads SARIF 2.1.0 to GitHub Code Scanning):
 
 ```yaml
-- uses: Ahmed-Gomaa1/piism@v0.9.1
+- uses: Ahmed-Gomaa1/piism@v0.9.2
   with:
     path: ./data
     sarif: piism.sarif
