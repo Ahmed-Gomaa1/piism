@@ -1,5 +1,5 @@
 name: "piism PII & Secret Scanner"
-description: "Offline-first Go CLI that scans Parquet, CSV, TSV, JSONL, logs, cloud storage, and Postgres for PII & secrets (SARIF + Step Summary)."
+description: "Scan Parquet, CSV, TSV, JSONL, logs, cloud storage, and Postgres for leaked PII & secrets with SARIF and Step Summary."
 author: "Ahmed-Gomaa1"
 
 branding:
