@@ -280,6 +280,10 @@ func TestIntegrationRealOracle(t *testing.T) {
 		`INSERT INTO PIISM_CI_CUSTOMERS (ID, EMAIL, KYC_NOTE) VALUES (2, 'sara@fintech.de', N'IBAN EG380019000500000000263180002 Card 5078-0300-0000-0003')`); err != nil {
 		t.Fatalf("insert oracle row 2 failed: %v", err)
 	}
+	// Oracle's SET TRANSACTION READ ONLY checks OBJ$.MTIME (1-second resolution).
+	// Wait >1s after CREATE TABLE DDL so the read-only snapshot SCN does not race
+	// with the table's creation timestamp and raise ORA-01466.
+	time.Sleep(2 * time.Second)
 
 	eng := detector.DefaultEngine()
 	ruleHits := map[string]int{}
