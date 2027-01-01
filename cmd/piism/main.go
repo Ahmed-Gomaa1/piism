@@ -55,18 +55,19 @@ func printUsage() {
 	fmt.Print(`piism — Offline-First Streaming PII Scanner & Join-Safe Pseudonymizer (GDPR / PCI-DSS / Egypt Law 151)
 
 Usage:
-  piism scan [flags] <file|dir|s3://|gs://|az://|postgres://|->   Scan local files, Parquet, Cloud, or Postgres
-  piism mask [flags] <file|->                                     Pseudonymize PII in-stream (CSV/JSONL/Parquet/Text/.gz)
-  piism init [flags]                                              Create starter or --from-scan piism.yaml policy
-  piism rules [flags]                                             List built-in + custom rules
-  piism version                                                   Show version
+  piism scan [flags] <file|dir|s3://|gs://|az://|postgres://|sqlserver://|oracle://|->   Scan files, Cloud, or SQL DBs
+  piism mask [flags] <file|postgres://|sqlserver://|oracle://|->                         Mask files or read-only DB export
+  piism init [flags]                                                                     Create starter or --from-scan piism.yaml
+  piism rules [flags]                                                                    List built-in + custom rules
+  piism version                                                                          Show version
 
 Examples:
   piism scan --report-md audit.md --report-html audit.html examples/
-  piism scan --sample 1000 s3://my-bucket/staging/users.parquet
-  piism scan --sample 500 --table public.customers postgres://ro_user:pass@host:5432/db
-  piism init --from-scan data/customers.parquet -o piism.yaml
-  piism mask --mode hmac --key-env PIISM_KEY --auto-kyc -o safe.parquet users.parquet
+  piism scan --sample 1000 --sample-mode spread s3://my-bucket/staging/users.parquet
+  piism scan --table dbo.customers "sqlserver://ro_user:pass@host:1433?database=core"
+  piism scan --table HR.EMPLOYEES oracle://ro_user:pass@host:1521/ORCLPDB1
+  piism mask --mode hmac --auto-kyc -o safe.parquet users.parquet
+  piism mask --mode fpe --table dbo.customers -o safe_fpe.parquet "sqlserver://ro_user:pass@host:1433?database=core"
 `)
 }
 

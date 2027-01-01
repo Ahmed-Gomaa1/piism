@@ -153,7 +153,21 @@ func TestIntegrationRealPostgres(t *testing.T) {
 			t.Errorf("expected rule %s hit from real PostgreSQL table, got hits=%+v", want, ruleHits)
 		}
 	}
-	t.Logf("Live PostgreSQL 16 integration PASS: rule hits=%+v", ruleHits)
+
+	// Also verify v0.11.0 full scan (limit=0), spread mode fallback, and StreamDatabaseExport on live Postgres 16!
+	var exportCols []string
+	exportRows := 0
+	chosen, err := StreamDatabaseExport(ctx, uri, "public.piism_ci_customers", 0, "spread", func(cols []string) error {
+		exportCols = cols
+		return nil
+	}, func(rec reader.Record) error {
+		exportRows++
+		return nil
+	})
+	if err != nil || chosen != "public.piism_ci_customers" || len(exportCols) != 3 || exportRows != 2 {
+		t.Fatalf("StreamDatabaseExport live Postgres failed: chosen=%q cols=%v rows=%d err=%v", chosen, exportCols, exportRows, err)
+	}
+	t.Logf("Live PostgreSQL 16 integration PASS: rule hits=%+v, exported=%d rows (%v)", ruleHits, exportRows, exportCols)
 }
 
 // TestIntegrationRealS3Parquet runs against a live S3-compatible server (e.g., RustFS)
