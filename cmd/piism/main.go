@@ -23,7 +23,7 @@ import (
 	"github.com/Ahmed-Gomaa1/piism/internal/source"
 )
 
-const version = "0.9.2"
+const version = "0.10.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -87,7 +87,7 @@ func buildEngineFromConfig(cfgPath string, onlyFlag string, excludeFlag string) 
 	if len(exclude) == 0 {
 		exclude = cfg.ExcludeRules
 	}
-	return detector.NewEngineWithCustom(only, exclude, customRules), cfg, nil
+	return detector.NewEngineWithOptions(only, exclude, customRules, cfg.ExtraCardBINs), cfg, nil
 }
 
 func runInit(args []string, stdout io.Writer, stderr io.Writer) int {
@@ -97,8 +97,13 @@ func runInit(args []string, stdout io.Writer, stderr io.Writer) int {
 	force := fsFlags.Bool("force", false, "Overwrite existing file")
 	fromScan := fsFlags.String("from-scan", "", "Scan a file, folder, cloud URI, or Postgres URI to auto-suggest piism.yaml")
 	sampleLimit := fsFlags.Int("sample", 500, "Max rows per source when using --from-scan")
+	sampleMode := fsFlags.String("sample-mode", "head", "Sampling strategy for --sample: head (first N rows) or spread (multi-row-group / reservoir / TABLESAMPLE)")
 	tableFlag := fsFlags.String("table", "", "Optional comma-separated tables when --from-scan points to a Postgres URI")
 	if err := fsFlags.Parse(args); err != nil {
+		return 2
+	}
+	if err := validateSampleMode(*sampleMode); err != nil {
+		fmt.Fprintf(stderr, "Error: %v\n", err)
 		return 2
 	}
 
@@ -117,6 +122,7 @@ func runInit(args []string, stdout io.Writer, stderr io.Writer) int {
 		rep, err := engine.ScanTargets(context.Background(), []string{rawTarget}, eng, engine.Options{
 			Format:      "auto",
 			SampleLimit: *sampleLimit,
+			SampleMode:  strings.ToLower(strings.TrimSpace(*sampleMode)),
 			Tables:      splitCSVFlag(*tableFlag),
 		})
 		if err != nil {
@@ -193,12 +199,17 @@ func runScan(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer)
 	reportHTML := fsFlags.String("report-html", "", "Write a standalone offline HTML Compliance report to path")
 	workers := fsFlags.Int("workers", 0, "Number of concurrent worker goroutines (0 = NumCPU)")
 	sampleLimit := fsFlags.Int("sample", 0, "Scan at most N rows per file/table (0 = scan all)")
+	sampleMode := fsFlags.String("sample-mode", "head", "Sampling strategy for --sample: head (first N rows) or spread (multi-row-group / reservoir / TABLESAMPLE)")
 	tableFlag := fsFlags.String("table", "", "Comma-separated table names for Postgres URIs (default: auto-discover)")
 	onlyFlag := fsFlags.String("only", "", "Comma-separated rule IDs to run (e.g. PII001,PII002)")
 	excludeFlag := fsFlags.String("exclude", "", "Comma-separated rule IDs to skip (e.g. PII014)")
 	showValues := fsFlags.Bool("show-values", false, "Show raw unmasked values (WARNING: unsafe for CI logs)")
 
 	if err := fsFlags.Parse(args); err != nil {
+		return 2
+	}
+	if err := validateSampleMode(*sampleMode); err != nil {
+		fmt.Fprintf(stderr, "Error: %v\n", err)
 		return 2
 	}
 
@@ -219,6 +230,7 @@ func runScan(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer)
 		ShowValues:  *showValues,
 		Workers:     *workers,
 		SampleLimit: *sampleLimit,
+		SampleMode:  strings.ToLower(strings.TrimSpace(*sampleMode)),
 		Tables:      splitCSVFlag(*tableFlag),
 		Policy:      cfg,
 	}
@@ -326,7 +338,7 @@ func printTerminalReport(w io.Writer, r engine.Report) {
 func runMask(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer) int {
 	fsFlags := flag.NewFlagSet("mask", flag.ContinueOnError)
 	fsFlags.SetOutput(stderr)
-	modeFlag := fsFlags.String("mode", "hmac", "Mask mode: hmac (join-safe), redact, partial")
+	modeFlag := fsFlags.String("mode", "hmac", "Mask mode: hmac (join-safe 128-bit), fpe (NIST FF1 format-preserving numeric), redact, partial")
 	formatFlag := fsFlags.String("format", "auto", "Input format: auto, csv, jsonl, parquet, text")
 	cfgFlag := fsFlags.String("config", "", "Path to piism.yaml policy file (auto-detected if present)")
 	outPath := fsFlags.String("o", "", "Output file path (defaults to stdout for Unix piping)")
@@ -580,6 +592,15 @@ func atomicReplaceFile(tmpPath, dstPath string) error {
 		return fmt.Errorf("renaming %s -> %s: %w", tmpPath, dstPath, err)
 	}
 	return nil
+}
+
+func validateSampleMode(raw string) error {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "head", "spread":
+		return nil
+	default:
+		return fmt.Errorf("unsupported --sample-mode %q (use head or spread)", raw)
+	}
 }
 
 func splitCSVFlag(raw string) []string {

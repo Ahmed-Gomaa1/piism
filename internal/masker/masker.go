@@ -38,7 +38,8 @@ func readBoundedMaskLine(br *bufio.Reader) ([]byte, error) {
 type Mode string
 
 const (
-	ModeHMAC    Mode = "hmac"    // Deterministic, join-safe, format-preserving HMAC-SHA256 pseudonymization
+	ModeHMAC    Mode = "hmac"    // Deterministic, join-safe 128-bit HMAC-SHA256 pseudonymization
+	ModeFPE     Mode = "fpe"     // Format-preserving NIST SP 800-38G FF1 encryption for numeric PII (CHAR(N) safe), HMAC fallback for non-numeric
 	ModeRedact  Mode = "redact"  // Full replacement with [REDACTED_<CATEGORY>]
 	ModePartial Mode = "partial" // Keeps first/last 3 chars (e.g. ahm****com) for debugging logs
 )
@@ -54,6 +55,7 @@ type Masker struct {
 	engine *detector.Engine
 	mode   Mode
 	key    []byte
+	fpe    *fpeEngine
 	policy *config.Config
 }
 
@@ -63,23 +65,30 @@ func (m *Masker) WithPolicy(cfg *config.Config) *Masker {
 	return m
 }
 
-// New constructs a Masker. When mode is ModeHMAC, a non-empty secret key is required
+// New constructs a Masker. When mode is ModeHMAC or ModeFPE, a non-empty secret key is required
 // so tokens cannot be reversed by brute-force or rainbow tables.
 func New(engine *detector.Engine, mode Mode, secretKey string) (*Masker, error) {
+	var fpeEng *fpeEngine
 	switch mode {
 	case ModeHMAC:
 		if strings.TrimSpace(secretKey) == "" {
 			return nil, fmt.Errorf("hmac mode requires a non-empty secret key (use --key-env PIISM_KEY)")
 		}
+	case ModeFPE:
+		if strings.TrimSpace(secretKey) == "" {
+			return nil, fmt.Errorf("fpe mode requires a non-empty secret key (use --key-env PIISM_KEY)")
+		}
+		fpeEng = newFPEEngine([]byte(secretKey))
 	case ModeRedact, ModePartial:
 		// No secret key needed.
 	default:
-		return nil, fmt.Errorf("unsupported mask mode %q (use hmac, redact, or partial)", mode)
+		return nil, fmt.Errorf("unsupported mask mode %q (use hmac, fpe, redact, or partial)", mode)
 	}
 	return &Masker{
 		engine: engine,
 		mode:   mode,
 		key:    []byte(secretKey),
+		fpe:    fpeEng,
 	}, nil
 }
 
@@ -107,6 +116,18 @@ func (m *Masker) MaskField(column string, text string) (string, int) {
 				return strings.Repeat("*", n), 1
 			}
 			return string(runes[:2]) + "****" + string(runes[n-2:]), 1
+		case ModeFPE:
+			// For purely numeric force_mask_columns with >= 6 digits (e.g. fixed-width CHAR(14) IDs),
+			// apply NIST FF1 preserving length & separators; otherwise fall back to FIELD_ HMAC-SHA256.
+			if m.fpe != nil {
+				if digits, ok := extractPureDigits(text); ok {
+					if enc, ok2 := m.fpe.encryptDigits("FORCE", digits); ok2 {
+						return reapplySeparators(text, enc), 1
+					}
+				}
+			}
+			norm := strings.Join(strings.Fields(strings.ToLower(text)), " ")
+			return "FIELD_" + m.hmacHex("FORCE", norm), 1
 		case ModeHMAC:
 			// Use a column-independent "FORCE" domain and collapsed lowercase whitespace so
 			// equivalent values across differently named columns (e.g. users.customer_name vs
@@ -163,6 +184,8 @@ func (m *Masker) transform(f detector.Finding) string {
 			return strings.Repeat("*", n)
 		}
 		return string(runes[:3]) + "****" + string(runes[n-3:])
+	case ModeFPE:
+		return m.transformFPE(f)
 	case ModeHMAC:
 		norm := normalizeForJoin(f.RuleID, f.Value)
 		digest := m.hmacHex(f.RuleID, norm)

@@ -3,6 +3,7 @@ module github.com/Ahmed-Gomaa1/piism
 go 1.26.0
 
 require (
+	github.com/capitalone/fpe v1.2.1
 	github.com/lib/pq v1.12.3
 	github.com/parquet-go/parquet-go v0.34.1
 	gopkg.in/yaml.v3 v3.0.1

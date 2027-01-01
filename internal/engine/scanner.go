@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -56,7 +57,8 @@ type Options struct {
 	Format      string
 	ShowValues  bool
 	Workers     int            // <= 0 defaults to runtime.NumCPU()
-	SampleLimit int            // <= 0 scans all rows; > 0 stops after N rows per file/table
+	SampleLimit int            // <= 0 scans all rows; > 0 samples N rows per file/table
+	SampleMode  string         // "head" (default) or "spread" (multi-row-group Parquet / reservoir CSV / TABLESAMPLE PG)
 	MaxMatches  int            // <= 0 defaults to defaultMaxReportMatches (100,000); < 0 disables cap
 	Tables      []string       // Optional table filter for PostgreSQL URIs
 	Policy      *config.Config // Optional piism.yaml governance policy
@@ -200,11 +202,22 @@ func ScanRemoteURI(ctx context.Context, uri string, eng *detector.Engine, opts O
 		if err != nil {
 			return Report{Matches: []Match{}}, err
 		}
-		ps, pErr := reader.OpenParquetReaderAt(ra, size)
+		var (
+			ps   reader.Stream
+			cl   io.Closer
+			pErr error
+		)
+		if opts.SampleLimit > 0 && strings.EqualFold(opts.SampleMode, "spread") {
+			sps, err := reader.OpenParquetSpreadReaderAt(ra, size, opts.SampleLimit)
+			ps, cl, pErr = sps, sps, err
+		} else {
+			hps, err := reader.OpenParquetReaderAt(ra, size)
+			ps, cl, pErr = hps, hps, err
+		}
 		if pErr != nil {
 			return Report{Matches: []Match{}}, pErr
 		}
-		defer ps.Close()
+		defer cl.Close()
 		res := scanRecordStream(ps, safeLabel, eng, opts)
 		if res.err != nil {
 			return Report{Matches: []Match{}}, res.err
@@ -246,11 +259,22 @@ func ScanRemoteURI(ctx context.Context, uri string, eng *detector.Engine, opts O
 		if readErr != nil {
 			return Report{Matches: []Match{}}, fmt.Errorf("downloading remote gzipped parquet %s: %w", safeLabel, readErr)
 		}
-		ps, pErr := reader.OpenParquetReaderAt(bytes.NewReader(data), int64(len(data)))
+		var (
+			ps   reader.Stream
+			cl   io.Closer
+			pErr error
+		)
+		if opts.SampleLimit > 0 && strings.EqualFold(opts.SampleMode, "spread") {
+			sps, err := reader.OpenParquetSpreadReaderAt(bytes.NewReader(data), int64(len(data)), opts.SampleLimit)
+			ps, cl, pErr = sps, sps, err
+		} else {
+			hps, err := reader.OpenParquetReaderAt(bytes.NewReader(data), int64(len(data)))
+			ps, cl, pErr = hps, hps, err
+		}
 		if pErr != nil {
 			return Report{Matches: []Match{}}, pErr
 		}
-		defer ps.Close()
+		defer cl.Close()
 		res = scanRecordStream(ps, safeLabel, eng, opts)
 	} else {
 		res = scanStream(r, safeLabel, logicalName, eng, opts)
@@ -284,7 +308,7 @@ func ScanPostgresURI(ctx context.Context, dbURI string, eng *detector.Engine, op
 	tableSet := make(map[string]bool)
 	colSet := make(map[string]bool)
 
-	err := source.StreamPostgres(ctx, dbURI, opts.Tables, opts.SampleLimit, func(tableLabel string, rec reader.Record) error {
+	err := source.StreamPostgresWithMode(ctx, dbURI, opts.Tables, opts.SampleLimit, opts.SampleMode, func(tableLabel string, rec reader.Record) error {
 		if !tableSet[tableLabel] {
 			tableSet[tableLabel] = true
 			rep.FilesScanned++
@@ -462,11 +486,22 @@ type streamScanResult struct {
 
 func scanSingleFile(path string, eng *detector.Engine, opts Options) streamScanResult {
 	if reader.DetectFormat(opts.Format, path) == "parquet" {
-		ps, err := reader.OpenParquetFile(path)
+		var (
+			ps  reader.Stream
+			cl  io.Closer
+			err error
+		)
+		if opts.SampleLimit > 0 && strings.EqualFold(opts.SampleMode, "spread") {
+			sps, sErr := reader.OpenParquetSpreadFile(path, opts.SampleLimit)
+			ps, cl, err = sps, sps, sErr
+		} else {
+			hps, hErr := reader.OpenParquetFile(path)
+			ps, cl, err = hps, hps, hErr
+		}
 		if err != nil {
 			return streamScanResult{err: err}
 		}
-		defer ps.Close()
+		defer cl.Close()
 		return scanRecordStream(ps, path, eng, opts)
 	}
 
@@ -491,11 +526,22 @@ func scanSingleFile(path string, eng *detector.Engine, opts Options) streamScanR
 			if readErr != nil {
 				return streamScanResult{err: fmt.Errorf("reading gzipped parquet: %w", readErr)}
 			}
-			ps, pErr := reader.OpenParquetReaderAt(bytes.NewReader(data), int64(len(data)))
+			var (
+				ps   reader.Stream
+				cl   io.Closer
+				pErr error
+			)
+			if opts.SampleLimit > 0 && strings.EqualFold(opts.SampleMode, "spread") {
+				sps, err := reader.OpenParquetSpreadReaderAt(bytes.NewReader(data), int64(len(data)), opts.SampleLimit)
+				ps, cl, pErr = sps, sps, err
+			} else {
+				hps, err := reader.OpenParquetReaderAt(bytes.NewReader(data), int64(len(data)))
+				ps, cl, pErr = hps, hps, err
+			}
 			if pErr != nil {
 				return streamScanResult{err: pErr}
 			}
-			defer ps.Close()
+			defer cl.Close()
 			return scanRecordStream(ps, path, eng, opts)
 		}
 	}
@@ -512,6 +558,19 @@ func scanStream(r io.Reader, reportLabel string, formatHint string, eng *detecto
 }
 
 func scanRecordStream(stream reader.Stream, label string, eng *detector.Engine, opts Options) streamScanResult {
+	type spreadAware interface {
+		IsSpreadSampled() bool
+	}
+	alreadySpread := false
+	if sa, ok := stream.(spreadAware); ok && sa.IsSpreadSampled() {
+		alreadySpread = true
+	}
+
+	// Deterministic Algorithm R Reservoir Sampling for non-Parquet streams when --sample-mode spread is set.
+	if opts.SampleLimit > 0 && strings.EqualFold(opts.SampleMode, "spread") && !alreadySpread {
+		return scanRecordStreamReservoir(stream, label, eng, opts)
+	}
+
 	maxCap := effectiveMaxMatches(opts)
 	var out streamScanResult
 	colSet := make(map[string]bool)
@@ -553,6 +612,71 @@ func scanRecordStream(stream reader.Stream, label string, eng *detector.Engine, 
 			}
 		}
 	}
+}
+
+// scanRecordStreamReservoir draws an unbiased, deterministic uniform sample of opts.SampleLimit
+// records across the entire stream using Algorithm R in O(SampleLimit) memory.
+func scanRecordStreamReservoir(stream reader.Stream, label string, eng *detector.Engine, opts Options) streamScanResult {
+	k := opts.SampleLimit
+	initCap := k
+	if initCap > 4096 {
+		initCap = 4096
+	}
+	reservoir := make([]reader.Record, 0, initCap)
+	rng := rand.New(rand.NewPCG(42, 0x706969736d))
+	seen := 0
+	var out streamScanResult
+	for {
+		rec, err := stream.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			out.err = err
+			return out
+		}
+		seen++
+		if len(reservoir) < k {
+			reservoir = append(reservoir, rec)
+		} else {
+			j := rng.IntN(seen)
+			if j < k {
+				reservoir[j] = rec
+			}
+		}
+	}
+
+	sort.Slice(reservoir, func(i, j int) bool {
+		return reservoir[i].RowNum < reservoir[j].RowNum
+	})
+
+	maxCap := effectiveMaxMatches(opts)
+	colSet := make(map[string]bool)
+	for idx, rec := range reservoir {
+		out.rows++
+		if idx < 50 {
+			for _, f := range rec.Fields {
+				if f.Column != "" && f.Column != "line" && f.Column != "$raw" &&
+					!strings.HasSuffix(f.Column, ".$key") && f.Column != "$key" && !strings.Contains(f.Column, "<key>") {
+					colSet[f.Column] = true
+				}
+			}
+		}
+		rowMatches := scanRecord(rec, label, eng, opts)
+		for _, m := range rowMatches {
+			out.totalMatches++
+			if m.Failing {
+				out.failingMatches++
+			}
+			if maxCap < 0 || len(out.matches) < maxCap {
+				out.matches = append(out.matches, m)
+			} else {
+				out.truncated = true
+			}
+		}
+	}
+	out.cols = mapKeysSorted(colSet)
+	return out
 }
 
 func scanRecord(rec reader.Record, label string, eng *detector.Engine, opts Options) []Match {

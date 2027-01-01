@@ -10,18 +10,29 @@ import (
 	"github.com/parquet-go/parquet-go/format"
 )
 
-// parquetStream streams Apache Parquet rows in bounded row-group batches across all row groups.
+// parquetStream streams Apache Parquet rows in bounded row-group batches across all row groups
+// (or a spread subset of row groups when opened via OpenParquetSpreadReaderAt).
 type parquetStream struct {
 	file          *parquet.File
 	colNames      []string
 	colSkipBinary []bool
 	rgIdx         int
+	selectedRGs   []int   // Optional spread row-group indices
+	rgQuotas      []int   // Optional per-selected-RG row quotas
+	rgStartRows   []int64 // Optional 0-based global start row offset per RG
+	selPos        int
+	rgRowsRead    int
 	rows          parquet.Rows
 	buf           []parquet.Row
 	bufPos        int
 	bufLen        int
 	rowNum        int
 	closer        io.Closer
+}
+
+// IsSpreadSampled reports whether this stream already performs unbiased row-group spread sampling.
+func (p *parquetStream) IsSpreadSampled() bool {
+	return len(p.selectedRGs) > 0
 }
 
 func isBinaryNonTextParquetType(typ parquet.Type) bool {
@@ -98,6 +109,83 @@ func OpenParquetReaderAt(ra io.ReaderAt, size int64) (*parquetStream, error) {
 	}, nil
 }
 
+// OpenParquetSpreadFile opens a local .parquet file using unbiased multi-row-group spread sampling
+// when sampleLimit > 0 and the file has multiple row groups.
+func OpenParquetSpreadFile(path string, sampleLimit int) (*parquetStream, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	ps, err := OpenParquetSpreadReaderAt(f, info.Size(), sampleLimit)
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	ps.closer = f
+	return ps, nil
+}
+
+// OpenParquetSpreadReaderAt opens a Parquet stream from any io.ReaderAt (local or HTTP 206 Range)
+// and distributes sampleLimit evenly across first, middle, and last row groups so late-file leaks
+// are detected without downloading or scanning the full file.
+func OpenParquetSpreadReaderAt(ra io.ReaderAt, size int64, sampleLimit int) (*parquetStream, error) {
+	ps, err := OpenParquetReaderAt(ra, size)
+	if err != nil {
+		return nil, err
+	}
+	rgs := ps.file.RowGroups()
+	if sampleLimit <= 0 || len(rgs) <= 1 {
+		return ps, nil
+	}
+
+	startRows := make([]int64, len(rgs))
+	nonEmpty := make([]int, 0, len(rgs))
+	var acc int64
+	for i, rg := range rgs {
+		startRows[i] = acc
+		nr := rg.NumRows()
+		if nr > 0 {
+			nonEmpty = append(nonEmpty, i)
+		}
+		acc += nr
+	}
+	if len(nonEmpty) <= 1 {
+		return ps, nil
+	}
+
+	k := len(nonEmpty)
+	if sampleLimit < k {
+		k = sampleLimit
+	}
+	selected := make([]int, k)
+	for i := 0; i < k; i++ {
+		if k == 1 {
+			selected[i] = nonEmpty[0]
+		} else {
+			selected[i] = nonEmpty[(i*(len(nonEmpty)-1))/(k-1)]
+		}
+	}
+	quotas := make([]int, k)
+	base := sampleLimit / k
+	rem := sampleLimit % k
+	for i := 0; i < k; i++ {
+		quotas[i] = base
+		if i < rem {
+			quotas[i]++
+		}
+	}
+
+	ps.selectedRGs = selected
+	ps.rgQuotas = quotas
+	ps.rgStartRows = startRows
+	return ps, nil
+}
+
 // Close releases any open row-group reader and underlying file handle.
 func (p *parquetStream) Close() error {
 	if p.rows != nil {
@@ -112,11 +200,21 @@ func (p *parquetStream) Close() error {
 
 // Next yields the next Parquet row as a Record (O(1) memory batching).
 func (p *parquetStream) Next() (Record, error) {
+	spread := len(p.selectedRGs) > 0
 	for {
+		if spread && p.rows != nil && p.selPos > 0 && p.rgRowsRead >= p.rgQuotas[p.selPos-1] {
+			_ = p.rows.Close()
+			p.rows = nil
+			p.bufPos = 0
+			p.bufLen = 0
+		}
 		if p.bufPos < p.bufLen {
 			row := p.buf[p.bufPos]
 			p.bufPos++
 			p.rowNum++
+			if spread {
+				p.rgRowsRead++
+			}
 			fields := make([]Field, 0, len(row))
 			for _, val := range row {
 				if val.IsNull() {
@@ -145,11 +243,22 @@ func (p *parquetStream) Next() (Record, error) {
 		// Refill batch from current row group or advance to the next row group.
 		if p.rows == nil {
 			rgs := p.file.RowGroups()
-			if p.rgIdx >= len(rgs) {
-				return Record{}, io.EOF
+			if spread {
+				if p.selPos >= len(p.selectedRGs) {
+					return Record{}, io.EOF
+				}
+				rgIdx := p.selectedRGs[p.selPos]
+				p.selPos++
+				p.rgRowsRead = 0
+				p.rowNum = int(p.rgStartRows[rgIdx])
+				p.rows = rgs[rgIdx].Rows()
+			} else {
+				if p.rgIdx >= len(rgs) {
+					return Record{}, io.EOF
+				}
+				p.rows = rgs[p.rgIdx].Rows()
+				p.rgIdx++
 			}
-			p.rows = rgs[p.rgIdx].Rows()
-			p.rgIdx++
 		}
 
 		n, err := p.rows.ReadRows(p.buf)
@@ -159,6 +268,11 @@ func (p *parquetStream) Next() (Record, error) {
 			continue
 		}
 		if err == io.EOF {
+			if spread && p.selPos > 0 && p.selPos < len(p.rgQuotas) {
+				if shortfall := p.rgQuotas[p.selPos-1] - p.rgRowsRead; shortfall > 0 {
+					p.rgQuotas[p.selPos] += shortfall
+				}
+			}
 			_ = p.rows.Close()
 			p.rows = nil
 			continue

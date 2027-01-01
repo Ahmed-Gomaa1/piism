@@ -58,8 +58,15 @@ var validEgyptianGovCodes = map[string]bool{
 //     Discover, UnionPay, JCB, Diners Club, Maestro, Egypt Meeza 5078, and Saudi Mada 9682).
 //  2. Luhn (mod-10) checksum validation (0 heap allocations).
 //
-// Proprietary domestic card ranges outside these prefixes can be added via custom_rules in piism.yaml.
+// Proprietary domestic card ranges outside these prefixes can be added via extra_card_bins in piism.yaml.
 func IsValidCardPAN(raw string) bool {
+	return IsValidCardPANWithExtraBINs(raw, nil)
+}
+
+// IsValidCardPANWithExtraBINs validates payment card PANs against built-in networks plus
+// any organization-configured proprietary BIN prefixes (e.g. extra_card_bins in piism.yaml),
+// still enforcing standard card grouping and Luhn mod-10 checksum validation.
+func IsValidCardPANWithExtraBINs(raw string, extraBINs []string) bool {
 	if !hasValidCardGrouping(raw) {
 		return false
 	}
@@ -79,10 +86,23 @@ func IsValidCardPAN(raw string) bool {
 	if n < 13 {
 		return false
 	}
-	if !matchesCardNetwork(digits[:n]) {
+	if !matchesCardNetwork(digits[:n]) && !matchesExtraCardBIN(digits[:n], extraBINs) {
 		return false
 	}
 	return IsValidLuhn(raw)
+}
+
+func matchesExtraCardBIN(d []byte, extraBINs []string) bool {
+	if len(extraBINs) == 0 {
+		return false
+	}
+	s := string(d)
+	for _, prefix := range extraBINs {
+		if prefix != "" && strings.HasPrefix(s, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // hasValidCardGrouping accepts ungrouped digits or standard payment card groupings

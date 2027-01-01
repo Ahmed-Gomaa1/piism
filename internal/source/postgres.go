@@ -3,13 +3,14 @@ package source
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
 	"time"
 
 	"github.com/Ahmed-Gomaa1/piism/internal/reader"
-	_ "github.com/lib/pq"
+	"github.com/lib/pq"
 )
 
 // IsDatabaseURI returns true if target is a PostgreSQL connection URI.
@@ -49,6 +50,12 @@ func SamplePostgres(ctx context.Context, rawURI string, tables []string, sampleR
 // explicit READ ONLY transaction (works through PgBouncer and cannot be bypassed via URI params),
 // skipping binary BYTEA columns and invoking onRow per row in bounded memory.
 func StreamPostgres(ctx context.Context, rawURI string, tables []string, sampleRows int, onRow func(tableLabel string, rec reader.Record) error) error {
+	return StreamPostgresWithMode(ctx, rawURI, tables, sampleRows, "head", onRow)
+}
+
+// StreamPostgresWithMode behaves like StreamPostgres, and when sampleMode == "spread" attempts
+// PostgreSQL TABLESAMPLE SYSTEM sampling across physical pages before falling back to LIMIT.
+func StreamPostgresWithMode(ctx context.Context, rawURI string, tables []string, sampleRows int, sampleMode string, onRow func(tableLabel string, rec reader.Record) error) error {
 	if sampleRows <= 0 {
 		sampleRows = 1000
 	}
@@ -81,7 +88,7 @@ func StreamPostgres(ctx context.Context, rawURI string, tables []string, sampleR
 
 	for _, tbl := range targetTables {
 		label := "postgres:" + tbl
-		if err := streamTableSample(ctx, db, tbl, sampleRows, func(rec reader.Record) error {
+		if err := streamTableSample(ctx, db, tbl, sampleRows, sampleMode, func(rec reader.Record) error {
 			return onRow(label, rec)
 		}); err != nil {
 			return fmt.Errorf("sampling table %s: %w", tbl, err)
@@ -153,28 +160,53 @@ func QuotePGIdentifier(raw string) string {
 	return strings.Join(quoted, ".")
 }
 
-func streamTableSample(ctx context.Context, db *sql.DB, tableName string, limit int, onRow func(reader.Record) error) error {
+func isTablesampleUnsupported(err error) bool {
+	var pqErr *pq.Error
+	if errors.As(err, &pqErr) {
+		// 0A000 = feature_not_supported (e.g., TABLESAMPLE on a view or foreign table)
+		return string(pqErr.Code) == "0A000"
+	}
+	return false
+}
+
+func streamTableSample(ctx context.Context, db *sql.DB, tableName string, limit int, sampleMode string, onRow func(reader.Record) error) error {
 	quoted := QuotePGIdentifier(tableName)
 	if quoted == "" {
 		return fmt.Errorf("empty table name")
 	}
 
+	if strings.EqualFold(strings.TrimSpace(sampleMode), "spread") {
+		n, err := runReadOnlyTableQuery(ctx, db, fmt.Sprintf("SELECT * FROM %s TABLESAMPLE SYSTEM (10) REPEATABLE (42) LIMIT %d", quoted, limit), onRow)
+		if err == nil && n > 0 {
+			return nil
+		}
+		// Never swallow mid-stream errors, context cancellations, or real permission/table errors.
+		if err != nil && (n > 0 || ctx.Err() != nil || !isTablesampleUnsupported(err)) {
+			return err
+		}
+		// Small tables (0 sampled pages) or views (0A000): fall back cleanly to LIMIT.
+	}
+
+	_, err := runReadOnlyTableQuery(ctx, db, fmt.Sprintf("SELECT * FROM %s LIMIT %d", quoted, limit), onRow)
+	return err
+}
+
+func runReadOnlyTableQuery(ctx context.Context, db *sql.DB, query string, onRow func(reader.Record) error) (int, error) {
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return fmt.Errorf("starting read-only tx: %w", err)
+		return 0, fmt.Errorf("starting read-only tx: %w", err)
 	}
 	defer tx.Rollback()
 
-	query := fmt.Sprintf("SELECT * FROM %s LIMIT %d", quoted, limit)
 	rows, err := tx.QueryContext(ctx, query)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer rows.Close()
 
 	cols, err := rows.Columns()
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	skipBinary := make([]bool, len(cols))
@@ -195,7 +227,7 @@ func streamTableSample(ctx context.Context, db *sql.DB, tableName string, limit 
 			ptrs[i] = &vals[i]
 		}
 		if err := rows.Scan(ptrs...); err != nil {
-			return err
+			return rowNum, err
 		}
 
 		fields := make([]reader.Field, 0, len(cols))
@@ -213,8 +245,8 @@ func streamTableSample(ctx context.Context, db *sql.DB, tableName string, limit 
 			fields = append(fields, reader.Field{Column: cols[i], Value: strVal})
 		}
 		if err := onRow(reader.Record{RowNum: rowNum, Fields: fields}); err != nil {
-			return err
+			return rowNum, err
 		}
 	}
-	return rows.Err()
+	return rowNum, rows.Err()
 }

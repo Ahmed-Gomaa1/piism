@@ -168,7 +168,7 @@ custom_rules:
 Drop `piism` into any pull request workflow (downloads the SHA-256 verified release binary, writes a Markdown summary to `$GITHUB_STEP_SUMMARY`, and optionally uploads SARIF 2.1.0 to GitHub Code Scanning):
 
 ```yaml
-- uses: Ahmed-Gomaa1/piism@v0.9.2
+- uses: Ahmed-Gomaa1/piism@v0.10.0
   with:
     path: ./data
     sarif: piism.sarif
@@ -192,11 +192,11 @@ Full benchmark methodology, Go microbenchmark allocations (`B/op`), Parquet 50K 
 
 ## Limitations
 
-- `HMAC-SHA256` masking is pseudonymization, not anonymization. Under GDPR Art. 4(5) and Egypt PDPL (Law 151/2020), masked records remain personal data for as long as the secret key exists.
+- `HMAC-SHA256` and `FF1` FPE masking are pseudonymization, not anonymization. Under GDPR Art. 4(5) and Egypt PDPL (Law 151/2020), masked records remain personal data for as long as the secret key exists.
 - Plain Arabic or English names and street addresses inside unstructured free text are not detected (no ML or NER models are bundled). `--auto-kyc` and `auto_force_kyc_columns` match column header names only (`customer_name`, `street_address`, `date_of_birth`, `اسم_العميل`, `العنوان`); pair with an NER tool if free-text names must be redacted.
-- Masked tokens are prefixed strings (`36-47` chars), not format-preserving numbers. Fixed-width `CHAR`/`VARCHAR` or numeric columns need schema changes before loading masked data.
-- `PII001` checks Luhn plus the card networks listed above. Proprietary domestic BIN ranges outside that list will not match unless added under `custom_rules`.
-- `--sample N` reads only the first `N` rows per file or table; a clean sample does not guarantee the remainder of the file has no PII.
+- `--mode hmac` emits prefixed strings (`36-47` chars). For fixed-width `CHAR(N)` numeric columns (e.g. `CHAR(14)` National IDs, PANs, SSNs, phones, or numeric `force_mask_columns` with `>= 6` digits / domain `>= 1,000,000`), use `--mode fpe` (audited NIST SP 800-38G FF1 via `capitalone/fpe`); note that `--mode fpe` is non-idempotent (do not re-mask FPE outputs), transforms UTF8/string columns in Parquet (not binary `INT64` columns), and falls back to 128-bit HMAC for non-numeric PII or domains `< 1,000,000`.
+- `PII001` checks Luhn plus the card networks listed above; proprietary domestic BIN prefixes can be added via `extra_card_bins` in `piism.yaml` (preserving Luhn validation) or `custom_rules`.
+- `--sample N` defaults to `--sample-mode head` (first `N` rows); use `--sample-mode spread` for unbiased multi-row-group Parquet sampling, deterministic Algorithm R reservoir sampling on CSV/JSONL/text, or repeatable `TABLESAMPLE SYSTEM` on PostgreSQL. Sampling still inspects a subset rather than proving the full dataset is leak-free.
 - Uncompressed remote Parquet files use HTTP `206 Range` requests with `If-Match`/`ETag` checks (saving bandwidth during `--sample`, while full scans still read most or all row-group data). Gzipped remote Parquet (`.parquet.gz`) is buffered in memory.
 - CI integration tests run against pinned emulator containers (`postgres:16.6-alpine`, `rustfs:1.0.3`, `fake-gcs-server:1.52`, `azurite:3.34.0`), not hosted production cloud accounts.
 

@@ -29,6 +29,7 @@ type Config struct {
 	IgnorePatterns      []string         `yaml:"ignore_patterns"`
 	ForceMaskColumns    []string         `yaml:"force_mask_columns"`
 	AutoForceKYCColumns bool             `yaml:"auto_force_kyc_columns"`
+	ExtraCardBINs       []string         `yaml:"extra_card_bins"`
 	CustomRules         []CustomRuleSpec `yaml:"custom_rules"`
 
 	// Precomputed lookup helpers populated during Load / Parse.
@@ -116,6 +117,24 @@ func (c *Config) prepare() error {
 			c.maskPrefixes[id] = cr.MaskPrefix
 		}
 	}
+	cleanBINs := make([]string, 0, len(c.ExtraCardBINs))
+	for idx, rawBIN := range c.ExtraCardBINs {
+		bin := strings.TrimSpace(rawBIN)
+		if bin == "" {
+			continue
+		}
+		if len(bin) < 2 || len(bin) > 8 {
+			return fmt.Errorf("extra_card_bins[%d] %q must be 2 to 8 digits", idx, rawBIN)
+		}
+		for i := 0; i < len(bin); i++ {
+			if bin[i] < '0' || bin[i] > '9' {
+				return fmt.Errorf("extra_card_bins[%d] %q must contain ASCII digits only", idx, rawBIN)
+			}
+		}
+		cleanBINs = append(cleanBINs, bin)
+	}
+	c.ExtraCardBINs = cleanBINs
+
 	return nil
 }
 

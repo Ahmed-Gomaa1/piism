@@ -108,6 +108,23 @@ func NewEngine(onlyIDs []string, excludeIDs []string) *Engine {
 
 // NewEngineWithCustom constructs the detection engine with built-in rules plus optional custom org rules.
 func NewEngineWithCustom(onlyIDs []string, excludeIDs []string, customRules []Rule) *Engine {
+	return NewEngineWithOptions(onlyIDs, excludeIDs, customRules, nil)
+}
+
+// NewEngineWithOptions constructs the detection engine with built-in rules, custom org rules,
+// and optional organization-specific card BIN prefixes (extra_card_bins in piism.yaml).
+func NewEngineWithOptions(onlyIDs []string, excludeIDs []string, customRules []Rule, extraCardBINs []string) *Engine {
+	var extraBINsCopy []string
+	if len(extraCardBINs) > 0 {
+		extraBINsCopy = make([]string, len(extraCardBINs))
+		copy(extraBINsCopy, extraCardBINs)
+	}
+	cardValidator := IsValidCardPAN
+	if len(extraBINsCopy) > 0 {
+		cardValidator = func(raw string) bool {
+			return IsValidCardPANWithExtraBINs(raw, extraBINsCopy)
+		}
+	}
 	rules := []Rule{
 		{
 			ID:       "PII001",
@@ -117,7 +134,7 @@ func NewEngineWithCustom(onlyIDs []string, excludeIDs []string, customRules []Ru
 			Priority:   99,
 			// Matches 13-19 digit card numbers optionally grouped by spaces or hyphens (always ends on a digit).
 			Pattern:  regexp.MustCompile(`\b\d(?:[ -]?\d){12,18}\b`),
-			Validate: IsValidCardPAN,
+			Validate: cardValidator,
 			ValidateContext: func(text string, start, end int, _ string) bool {
 				return !isFloatOrSignedIDContext(text, start, end)
 			},
