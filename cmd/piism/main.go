@@ -23,7 +23,7 @@ import (
 	"github.com/Ahmed-Gomaa1/piism/internal/source"
 )
 
-const version = "0.10.0"
+const version = "0.11.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -321,7 +321,8 @@ func printTerminalReport(w io.Writer, r engine.Report) {
 	fmt.Fprintln(w, strings.Repeat("-", 92))
 	for _, m := range r.Matches {
 		label := m.File
-		if !strings.HasPrefix(label, "postgres:") && !strings.HasPrefix(label, "s3://") &&
+		if !strings.HasPrefix(label, "postgres:") && !strings.HasPrefix(label, "sqlserver:") &&
+			!strings.HasPrefix(label, "oracle:") && !strings.HasPrefix(label, "s3://") &&
 			!strings.HasPrefix(label, "gs://") && !strings.HasPrefix(label, "az://") &&
 			!strings.HasPrefix(label, "http://") && !strings.HasPrefix(label, "https://") {
 			label = filepath.Base(label)
@@ -345,16 +346,23 @@ func runMask(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer)
 	keyEnv := fsFlags.String("key-env", "PIISM_KEY", "Environment variable holding the HMAC-SHA256 secret key (falls back to PIISM_SALT)")
 	saltEnv := fsFlags.String("salt-env", "", "Deprecated alias for --key-env")
 	autoKYC := fsFlags.Bool("auto-kyc", false, "Automatically force-mask common English/Arabic KYC name/address/DOB columns")
+	tableFlag := fsFlags.String("table", "", "Source table name for read-only database masked export (postgres://, sqlserver://, oracle://)")
+	sampleLimit := fsFlags.Int("sample", 0, "Export at most N rows from a database URI (0 = full table export)")
+	sampleMode := fsFlags.String("sample-mode", "head", "Sampling strategy for database export --sample: head or spread")
 	onlyFlag := fsFlags.String("only", "", "Comma-separated rule IDs to mask (e.g. PII001,PII003)")
 	excludeFlag := fsFlags.String("exclude", "", "Comma-separated rule IDs to skip (e.g. PII014)")
 
 	if err := fsFlags.Parse(args); err != nil {
 		return 2
 	}
+	if err := validateSampleMode(*sampleMode); err != nil {
+		fmt.Fprintf(stderr, "Error: %v\n", err)
+		return 2
+	}
 
 	targets := fsFlags.Args()
 	if len(targets) != 1 {
-		fmt.Fprintln(stderr, "Error: `piism mask` expects exactly one input file or '-' for stdin.")
+		fmt.Fprintln(stderr, "Error: `piism mask` expects exactly one input file, database URI, or '-' for stdin.")
 		return 2
 	}
 
@@ -462,8 +470,69 @@ func runMask(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer)
 		return nil
 	}
 
+	// Read-only masked export from PostgreSQL, SQL Server, or Oracle directly into Parquet/CSV/TSV/JSONL.
+	if source.IsDatabaseURI(inputTarget) {
+		exportFmt := strings.ToLower(strings.TrimSpace(*formatFlag))
+		if exportFmt == "" || exportFmt == "auto" {
+			if useTempFile {
+				outHint := *outPath
+				if wantGzipOut {
+					outHint = outHint[:len(outHint)-3]
+				}
+				exportFmt = reader.DetectFormat("auto", outHint)
+				if exportFmt == "text" {
+					exportFmt = "csv"
+				}
+			} else {
+				exportFmt = "csv"
+			}
+		}
+		if exportFmt == "parquet" && wantGzipOut {
+			fmt.Fprintln(stderr, "Error: parquet export is already Snappy-compressed; use a .parquet output path instead of .parquet.gz.")
+			return 2
+		}
+		if err := initOutput(exportFmt != "parquet"); err != nil {
+			fmt.Fprintf(stderr, "Error: %v\n", err)
+			return 2
+		}
+		exporter, err := m.NewRecordExporter(outWriter, exportFmt)
+		if err != nil {
+			fmt.Fprintf(stderr, "Error: %v\n", err)
+			return 2
+		}
+		chosenTable, err := source.StreamDatabaseExport(
+			context.Background(),
+			inputTarget,
+			*tableFlag,
+			*sampleLimit,
+			strings.ToLower(strings.TrimSpace(*sampleMode)),
+			exporter.WriteHeader,
+			exporter.WriteRecord,
+		)
+		if err != nil {
+			fmt.Fprintf(stderr, "Error: %v\n", err)
+			return 2
+		}
+		stats, err := exporter.Close()
+		if err != nil {
+			fmt.Fprintf(stderr, "Error finalizing %s export: %v\n", exportFmt, err)
+			return 2
+		}
+		if err := commitOutput(); err != nil {
+			fmt.Fprintf(stderr, "Error committing %s: %v\n", *outPath, err)
+			return 2
+		}
+		fmt.Fprintf(stderr, "[MASKED] mode=%s source=%s table=%s format=%s rows=%d tokens_masked=%d duration=%dms\n",
+			*modeFlag, source.SanitizeURI(inputTarget), chosenTable, exportFmt, stats.RowsProcessed, stats.TokensMasked, time.Since(start).Milliseconds())
+		return 0
+	}
+
 	// Parquet requires io.ReaderAt to read metadata footer before streaming row groups.
 	if resolvedFormat == "parquet" {
+		if wantGzipOut {
+			fmt.Fprintln(stderr, "Error: parquet output is already Snappy-compressed; use a .parquet output path instead of .parquet.gz.")
+			return 2
+		}
 		if inputTarget == "-" {
 			fmt.Fprintln(stderr, "Error: parquet masking requires a local file path (not stdin).")
 			return 2

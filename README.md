@@ -1,6 +1,6 @@
 ![piism](docs/assets/banner.svg)
 
-**piism** is an offline-first Go CLI for PII discovery, mathematical validation, and deterministic 128-bit `HMAC-SHA256` pseudonymization across data files, cloud object storage, and PostgreSQL. It ships as a single static binary with no external runtime dependencies and includes regional banking rules for Egypt and MENA alongside GDPR and PCI-DSS checks.
+**piism** is an offline-first Go CLI for PII discovery, mathematical validation, and deterministic 128-bit `HMAC-SHA256` / NIST FF1 (`--mode fpe`) pseudonymization across data files, cloud object storage, and read-only SQL databases (PostgreSQL, SQL Server, Oracle — pure Go, zero CGO or Oracle Instant Client). It ships as a single static binary with no external runtime dependencies and includes regional banking rules for Egypt and MENA alongside GDPR and PCI-DSS checks.
 
 [![CI](https://github.com/Ahmed-Gomaa1/piism/actions/workflows/ci.yml/badge.svg)](https://github.com/Ahmed-Gomaa1/piism/actions/workflows/ci.yml)
 [![Go](https://img.shields.io/badge/Go-1.26+-00ADD8.svg)](https://go.dev/)
@@ -39,7 +39,7 @@ docker run --rm --network=none -v "$PWD:/data:ro" piism scan /data/examples
 | Package | Responsibility |
 | :--- | :--- |
 | `cmd/piism` | Subcommands (`scan`, `mask`, `init`, `rules`, `version`), flags, and exit codes (`0`/`1`/`2`) |
-| `internal/source` | Pure-Go AWS SigV4, GCS, Azure Blob, HTTP Range `io.ReaderAt` + `ETag`, and read-only Postgres sampler |
+| `internal/source` | Pure-Go AWS SigV4, GCS, Azure Blob, HTTP Range `io.ReaderAt` + `ETag`, and read-only PostgreSQL / SQL Server / Oracle streaming |
 | `internal/reader` | Streaming row readers (`CSV` ReuseRecord, nested `JSONL` >64KB, `Text`, schema-aware `Parquet`) |
 | `internal/engine` | Bounded goroutine worker pool, `.gz` streaming, column header capture, deterministic report sorting |
 | `internal/detector` | 14 built-in rules, Arabic/Persian digit offset mapping, fuzz-verified `preCheck`, stack-allocated math validators |
@@ -51,20 +51,22 @@ docker run --rm --network=none -v "$PWD:/data:ro" piism scan /data/examples
 
 ## Usage
 
-### Scan files, cloud storage, or PostgreSQL
+### Scan files, cloud storage, or SQL databases (PostgreSQL / SQL Server / Oracle)
 
 ```bash
 # Local files, folders, Parquet, .gz archives, or stdin (exits 1 when failing matches are found)
 piism scan examples/
-piism scan --sample 1000 data/customers.parquet
+piism scan --sample 1000 --sample-mode spread data/customers.parquet
 
 # Export JSON, SARIF 2.1.0, or offline Markdown / HTML audit reports
 piism scan --sarif ./data > piism.sarif
 piism scan --report-md audit.md --report-html audit.html ./data
 
-# Sample cloud storage (HTTP Range reads for uncompressed Parquet) or read-only PostgreSQL
-piism scan --sample 500 s3://my-bucket/staging/users.parquet
-piism scan --sample 500 --table public.customers postgres://ro_user:pass@host:5432/db
+# Sample cloud storage (HTTP Range reads for uncompressed Parquet) or full/sampled read-only SQL databases
+piism scan --sample 500 --sample-mode spread s3://my-bucket/staging/users.parquet
+piism scan --table public.customers postgres://ro_user:pass@host:5432/db
+piism scan --sample 500 --sample-mode spread --table dbo.customers "sqlserver://ro_user:pass@host:1433?database=core"
+piism scan --table HR.EMPLOYEES oracle://ro_user:pass@host:1521/ORCLPDB1
 ```
 
 ### Pseudonymize data (`mask`)
@@ -76,6 +78,13 @@ export PIISM_KEY="your-staging-secret-key"
 
 # Mask Parquet while preserving non-string column types
 piism mask --mode hmac -o safe.parquet data/customers.parquet
+
+# Format-preserving NIST SP 800-38G FF1 encryption for fixed-width numeric columns (e.g. CHAR(14) National IDs)
+piism mask --mode fpe -o safe_fpe.csv data/customers.csv
+
+# Read-only masked export directly from PostgreSQL, SQL Server, or Oracle into Parquet/CSV/JSONL (never writes to DB)
+piism mask --mode hmac --table dbo.customers -o safe_customers.parquet "sqlserver://ro_user:pass@host:1433?database=core"
+piism mask --mode fpe  --table HR.EMPLOYEES  -o safe_employees.csv     oracle://ro_user:pass@host:1521/ORCLPDB1
 
 # Also force-mask columns matching common English/Arabic KYC headers (customer_name, street_address, اسم_العميل, ...)
 piism mask --mode hmac --auto-kyc -o safe.csv data/customers.csv
@@ -168,7 +177,7 @@ custom_rules:
 Drop `piism` into any pull request workflow (downloads the SHA-256 verified release binary, writes a Markdown summary to `$GITHUB_STEP_SUMMARY`, and optionally uploads SARIF 2.1.0 to GitHub Code Scanning):
 
 ```yaml
-- uses: Ahmed-Gomaa1/piism@v0.10.0
+- uses: Ahmed-Gomaa1/piism@v0.11.0
   with:
     path: ./data
     sarif: piism.sarif
@@ -198,7 +207,7 @@ Full benchmark methodology, Go microbenchmark allocations (`B/op`), Parquet 50K 
 - `PII001` checks Luhn plus the card networks listed above; proprietary domestic BIN prefixes can be added via `extra_card_bins` in `piism.yaml` (preserving Luhn validation) or `custom_rules`.
 - `--sample N` defaults to `--sample-mode head` (first `N` rows); use `--sample-mode spread` for unbiased multi-row-group Parquet sampling, deterministic Algorithm R reservoir sampling on CSV/JSONL/text, or repeatable `TABLESAMPLE SYSTEM` on PostgreSQL. Sampling still inspects a subset rather than proving the full dataset is leak-free.
 - Uncompressed remote Parquet files use HTTP `206 Range` requests with `If-Match`/`ETag` checks (saving bandwidth during `--sample`, while full scans still read most or all row-group data). Gzipped remote Parquet (`.parquet.gz`) is buffered in memory.
-- CI integration tests run against pinned emulator containers (`postgres:16.6-alpine`, `rustfs:1.0.3`, `fake-gcs-server:1.52`, `azurite:3.34.0`), not hosted production cloud accounts.
+- CI integration tests run against pinned emulator containers (`postgres:16.6-alpine`, `rustfs:1.0.3`, `fake-gcs-server:1.52`, `azurite:3.34.0`), not hosted production cloud accounts. SQL Server (`go-mssqldb`) and Oracle (`go-ora/v2`) read-only query builders, URI security guards, and masked exporters are unit-tested; live SQL Server and Oracle end-to-end validation should be run against staging instances before production rollout.
 
 ## License
 
