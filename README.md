@@ -1,6 +1,6 @@
 ![piism](docs/assets/banner.svg)
 
-**piism** is an offline-first Go CLI for PII discovery, mathematical validation, and deterministic 128-bit `HMAC-SHA256` / NIST FF1 (`--mode fpe`) pseudonymization across data files, cloud object storage, and read-only SQL databases (PostgreSQL, SQL Server, Oracle — pure Go, zero CGO or Oracle Instant Client). It ships as a single static binary with no external runtime dependencies and includes regional banking rules for Egypt and MENA alongside GDPR and PCI-DSS checks.
+**piism** is an offline-first Go CLI for PII discovery, mathematical validation, and deterministic 128-bit `HMAC-SHA256` / NIST FF1 (`--mode fpe`) pseudonymization across Parquet, Excel (`.xlsx`/`.xlsm`), XML (ISO 20022 / goAML), CSV, TSV, JSON/JSONL, cloud object storage, and read-only SQL databases (PostgreSQL, SQL Server, Oracle — pure Go, zero CGO or Oracle Instant Client). It ships as a single static binary with no external runtime dependencies and includes regional banking rules for Egypt and MENA alongside GDPR and PCI-DSS checks.
 
 [![CI](https://github.com/Ahmed-Gomaa1/piism/actions/workflows/ci.yml/badge.svg)](https://github.com/Ahmed-Gomaa1/piism/actions/workflows/ci.yml)
 [![Go](https://img.shields.io/badge/Go-1.26+-00ADD8.svg)](https://go.dev/)
@@ -40,7 +40,7 @@ docker run --rm --network=none -v "$PWD:/data:ro" piism scan /data/examples
 | :--- | :--- |
 | `cmd/piism` | Subcommands (`scan`, `mask`, `init`, `rules`, `version`), flags, and exit codes (`0`/`1`/`2`) |
 | `internal/source` | Pure-Go AWS SigV4, GCS, Azure Blob, HTTP Range `io.ReaderAt` + `ETag`, and read-only PostgreSQL / SQL Server / Oracle streaming |
-| `internal/reader` | Streaming row readers (`CSV` ReuseRecord, nested `JSONL` >64KB, `Text`, schema-aware `Parquet`) |
+| `internal/reader` | Streaming row readers (`CSV`/`TSV`, `JSON`/`JSONL`, `Excel .xlsx/.xlsm`, `XML`, `Text`, schema-aware `Parquet`) |
 | `internal/engine` | Bounded goroutine worker pool, `.gz` streaming, column header capture, deterministic report sorting |
 | `internal/detector` | 14 built-in rules, Arabic/Persian digit offset mapping, fuzz-verified `preCheck`, stack-allocated math validators |
 | `internal/masker` | Join-safe canonicalization, 128-bit HMAC pseudonymization, schema-preserving Parquet 50K row-group writer |
@@ -54,9 +54,10 @@ docker run --rm --network=none -v "$PWD:/data:ro" piism scan /data/examples
 ### Scan files, cloud storage, or SQL databases (PostgreSQL / SQL Server / Oracle)
 
 ```bash
-# Local files, folders, Parquet, .gz archives, or stdin (exits 1 when failing matches are found)
+# Local files, folders, Parquet, Excel (.xlsx), XML (ISO 20022), JSON/JSONL, .gz archives, or stdin (exits 1 on leak)
 piism scan examples/
 piism scan --sample 1000 --sample-mode spread data/customers.parquet
+piism scan reports/pacs008.xml exports/kyc_sheet.xlsx
 
 # Export JSON, SARIF 2.1.0, or offline Markdown / HTML audit reports
 piism scan --sarif ./data > piism.sarif
@@ -76,8 +77,10 @@ HMAC keys are read from environment variables only (`PIISM_KEY` by default; `PII
 ```bash
 export PIISM_KEY="your-staging-secret-key"
 
-# Mask Parquet while preserving non-string column types
+# Mask Parquet, Excel (.xlsx), XML (ISO 20022), or JSON while preserving schemas, formulas, and namespaces
 piism mask --mode hmac -o safe.parquet data/customers.parquet
+piism mask --mode hmac --auto-kyc -o safe_kyc.xlsx exports/kyc_sheet.xlsx
+piism mask --mode hmac -o safe_pacs008.xml reports/pacs008.xml
 
 # Format-preserving NIST SP 800-38G FF1 encryption for fixed-width numeric columns (e.g. CHAR(14) National IDs)
 piism mask --mode fpe -o safe_fpe.csv data/customers.csv
@@ -177,7 +180,7 @@ custom_rules:
 Drop `piism` into any pull request workflow (downloads the SHA-256 verified release binary, writes a Markdown summary to `$GITHUB_STEP_SUMMARY`, and optionally uploads SARIF 2.1.0 to GitHub Code Scanning):
 
 ```yaml
-- uses: Ahmed-Gomaa1/piism@v0.11.0
+- uses: Ahmed-Gomaa1/piism@v0.12.0
   with:
     path: ./data
     sarif: piism.sarif
@@ -204,7 +207,7 @@ Full benchmark methodology, Go microbenchmark allocations (`B/op`), Parquet 50K 
 - `HMAC-SHA256` and `FF1` FPE masking are pseudonymization, not anonymization. Under GDPR Art. 4(5) and Egypt PDPL (Law 151/2020), masked records remain personal data for as long as the secret key exists.
 - Plain Arabic or English names and street addresses inside unstructured free text are not detected (no ML or NER models are bundled). `--auto-kyc` and `auto_force_kyc_columns` match column header names only (`customer_name`, `street_address`, `date_of_birth`, `اسم_العميل`, `العنوان`); pair with an NER tool if free-text names must be redacted.
 - `--mode fpe` (NIST SP 800-38G FF1) is non-idempotent (do not re-mask FPE outputs), transforms UTF8/string columns in Parquet (not binary `INT64` columns), and falls back to 128-bit HMAC for non-numeric PII or domains `< 1,000,000` (`< 6` digits).
-- Gzipped remote Parquet (`.parquet.gz`) is buffered in memory (uncompressed remote Parquet streams via HTTP `206 Range` + `ETag`). CI runs live container tests against PostgreSQL 16, RustFS S3, fake-gcs-server, and Azurite; SQL Server and Oracle are unit-tested and should be validated against staging instances before production rollout.
+- Gzipped remote Parquet (`.parquet.gz`) is buffered in memory (uncompressed remote Parquet streams via HTTP `206 Range` + `ETag`). Legacy binary Excel `.xls` (BIFF8) is not supported (convert to `.xlsx` or `.csv`); Excel formulas are preserved unmasked. CI runs live container tests against PostgreSQL 16, SQL Server 2022, Oracle 23ai Free, RustFS S3, fake-gcs-server, and Azurite rather than hosted production cloud accounts.
 
 ## License
 

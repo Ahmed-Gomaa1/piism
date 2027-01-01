@@ -23,7 +23,7 @@ import (
 	"github.com/Ahmed-Gomaa1/piism/internal/source"
 )
 
-const version = "0.11.0"
+const version = "0.12.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -192,7 +192,7 @@ func runRules(args []string, stdout io.Writer, stderr io.Writer) int {
 func runScan(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer) int {
 	fsFlags := flag.NewFlagSet("scan", flag.ContinueOnError)
 	fsFlags.SetOutput(stderr)
-	formatFlag := fsFlags.String("format", "auto", "Input format: auto, csv, jsonl, parquet, text")
+	formatFlag := fsFlags.String("format", "auto", "Input format: auto, csv, tsv, json, jsonl, parquet, xlsx, xml, text")
 	cfgFlag := fsFlags.String("config", "", "Path to piism.yaml policy file (auto-detected if present)")
 	jsonOut := fsFlags.Bool("json", false, "Output machine-readable JSON report")
 	sarifOut := fsFlags.Bool("sarif", false, "Output SARIF 2.1.0 report for GitHub Code Scanning")
@@ -341,7 +341,7 @@ func runMask(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer)
 	fsFlags := flag.NewFlagSet("mask", flag.ContinueOnError)
 	fsFlags.SetOutput(stderr)
 	modeFlag := fsFlags.String("mode", "hmac", "Mask mode: hmac (join-safe 128-bit), fpe (NIST FF1 format-preserving numeric), redact, partial")
-	formatFlag := fsFlags.String("format", "auto", "Input format: auto, csv, jsonl, parquet, text")
+	formatFlag := fsFlags.String("format", "auto", "Input format: auto, csv, tsv, json, jsonl, parquet, xlsx, xml, text")
 	cfgFlag := fsFlags.String("config", "", "Path to piism.yaml policy file (auto-detected if present)")
 	outPath := fsFlags.String("o", "", "Output file path (defaults to stdout for Unix piping)")
 	keyEnv := fsFlags.String("key-env", "PIISM_KEY", "Environment variable holding the HMAC-SHA256 secret key (falls back to PIISM_SALT)")
@@ -609,7 +609,7 @@ func runMask(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer)
 	}
 	defer closeInput()
 
-	if err := initOutput(resolvedFormat != "parquet"); err != nil {
+	if err := initOutput(resolvedFormat != "parquet" && resolvedFormat != "xlsx"); err != nil {
 		fmt.Fprintf(stderr, "Error: %v\n", err)
 		return 2
 	}
@@ -623,6 +623,19 @@ func runMask(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer)
 			return 2
 		}
 		stats, err = m.MaskParquet(bytes.NewReader(data), int64(len(data)), outWriter)
+	case "xlsx":
+		if wantGzipOut {
+			fmt.Fprintln(stderr, "Error: Excel (.xlsx) output is already ZIP-compressed; use a .xlsx output path instead of .xlsx.gz.")
+			return 2
+		}
+		stats, err = m.MaskExcel(inReader, outWriter)
+	case "xls":
+		fmt.Fprintln(stderr, "Error: legacy binary Excel (.xls) is not supported; save/convert as .xlsx or .csv.")
+		return 2
+	case "xml":
+		stats, err = m.MaskXML(inReader, outWriter)
+	case "json":
+		stats, err = m.MaskJSON(inReader, outWriter)
 	case "csv":
 		stats, err = m.MaskCSV(inReader, outWriter)
 	case "tsv":

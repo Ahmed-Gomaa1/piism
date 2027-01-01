@@ -170,6 +170,167 @@ func TestIntegrationRealPostgres(t *testing.T) {
 	t.Logf("Live PostgreSQL 16 integration PASS: rule hits=%+v, exported=%d rows (%v)", ruleHits, exportRows, exportCols)
 }
 
+// TestIntegrationRealSQLServer runs against a live SQL Server 2022 instance when
+// PIISM_TEST_MSSQL_URI is set (executed automatically in GitHub Actions CI).
+func TestIntegrationRealSQLServer(t *testing.T) {
+	uri := strings.TrimSpace(os.Getenv("PIISM_TEST_MSSQL_URI"))
+	if uri == "" {
+		t.Skip("set PIISM_TEST_MSSQL_URI to run live SQL Server integration test")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	db, err := sql.Open("sqlserver", uri)
+	if err != nil {
+		t.Fatalf("sql.Open(sqlserver) failed: %v", err)
+	}
+	defer db.Close()
+
+	_, err = db.ExecContext(ctx, `
+		IF OBJECT_ID('dbo.piism_ci_customers', 'U') IS NOT NULL DROP TABLE dbo.piism_ci_customers;
+		CREATE TABLE dbo.piism_ci_customers (
+			id INT PRIMARY KEY,
+			guid UNIQUEIDENTIFIER NOT NULL,
+			email NVARCHAR(200),
+			kyc_note NVARCHAR(500)
+		);
+		INSERT INTO dbo.piism_ci_customers (id, guid, email, kyc_note) VALUES
+			(1, '00112233-4455-6677-8899-AABBCCDDEEFF', N'Ahmed.Gomaa@NBK.com', N'الرقم القومي ٣٠١٠٥١٥٠١٠١٢٣٤ وموبايل ٠١٠١٢٣٤٥٦٧٨'),
+			(2, '11223344-5566-7788-99AA-BBCCDDEEFF00', N'sara@fintech.de', N'IBAN EG380019000500000000263180002 Card 5078-0300-0000-0003');
+	`)
+	if err != nil {
+		t.Fatalf("seeding sqlserver table failed: %v", err)
+	}
+
+	eng := detector.DefaultEngine()
+	ruleHits := map[string]int{}
+	sawGUID := false
+	rowsSeen := 0
+	err = StreamDatabase(ctx, uri, []string{"dbo.piism_ci_customers"}, 0, "head", func(tableLabel string, rec reader.Record) error {
+		rowsSeen++
+		for _, f := range rec.Fields {
+			if strings.EqualFold(f.Column, "guid") && strings.EqualFold(f.Value, "00112233-4455-6677-8899-aabbccddeeff") {
+				sawGUID = true
+			}
+			for _, hit := range eng.Scan(f.Value) {
+				ruleHits[hit.RuleID]++
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("StreamDatabase(sqlserver) failed: %v", err)
+	}
+	if rowsSeen != 2 || !sawGUID {
+		t.Fatalf("expected 2 rows and formatted UNIQUEIDENTIFIER, got rows=%d sawGUID=%v", rowsSeen, sawGUID)
+	}
+	for _, want := range []string{"PII001", "PII002", "PII003", "PII004", "PII005"} {
+		if ruleHits[want] == 0 {
+			t.Errorf("expected rule %s hit from live SQL Server table, got %+v", want, ruleHits)
+		}
+	}
+
+	var exportCols []string
+	exportRows := 0
+	chosen, err := StreamDatabaseExport(ctx, uri, "dbo.piism_ci_customers", 10, "spread", func(cols []string) error {
+		exportCols = cols
+		return nil
+	}, func(rec reader.Record) error {
+		exportRows++
+		return nil
+	})
+	if err != nil || chosen != "dbo.piism_ci_customers" || len(exportCols) != 4 || exportRows != 2 {
+		t.Fatalf("StreamDatabaseExport(sqlserver) failed: chosen=%q cols=%v rows=%d err=%v", chosen, exportCols, exportRows, err)
+	}
+	t.Logf("Live SQL Server 2022 integration PASS: rule hits=%+v, exported=%d rows (%v)", ruleHits, exportRows, exportCols)
+}
+
+// TestIntegrationRealOracle runs against a live Oracle 23ai Free instance when
+// PIISM_TEST_ORACLE_URI is set (executed automatically in GitHub Actions CI).
+func TestIntegrationRealOracle(t *testing.T) {
+	uri := strings.TrimSpace(os.Getenv("PIISM_TEST_ORACLE_URI"))
+	if uri == "" {
+		t.Skip("set PIISM_TEST_ORACLE_URI to run live Oracle integration test")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	db, err := sql.Open("oracle", uri)
+	if err != nil {
+		t.Fatalf("sql.Open(oracle) failed: %v", err)
+	}
+	defer db.Close()
+
+	_, _ = db.ExecContext(ctx, `DROP TABLE PIISM_CI_CUSTOMERS`)
+	if _, err := db.ExecContext(ctx, `
+		CREATE TABLE PIISM_CI_CUSTOMERS (
+			ID NUMBER PRIMARY KEY,
+			EMAIL VARCHAR2(200),
+			KYC_NOTE NVARCHAR2(500)
+		)`); err != nil {
+		t.Fatalf("creating oracle table failed: %v", err)
+	}
+	if _, err := db.ExecContext(ctx,
+		`INSERT INTO PIISM_CI_CUSTOMERS (ID, EMAIL, KYC_NOTE) VALUES (1, 'Ahmed.Gomaa@NBK.com', N'الرقم القومي ٣٠١٠٥١٥٠١٠١٢٣٤ وموبايل ٠١٠١٢٣٤٥٦٧٨')`); err != nil {
+		t.Fatalf("insert oracle row 1 failed: %v", err)
+	}
+	if _, err := db.ExecContext(ctx,
+		`INSERT INTO PIISM_CI_CUSTOMERS (ID, EMAIL, KYC_NOTE) VALUES (2, 'sara@fintech.de', N'IBAN EG380019000500000000263180002 Card 5078-0300-0000-0003')`); err != nil {
+		t.Fatalf("insert oracle row 2 failed: %v", err)
+	}
+
+	eng := detector.DefaultEngine()
+	ruleHits := map[string]int{}
+	rowsSeen := 0
+	err = StreamDatabase(ctx, uri, nil, 0, "head", func(tableLabel string, rec reader.Record) error {
+		if !strings.HasSuffix(strings.ToUpper(tableLabel), "PIISM_CI_CUSTOMERS") {
+			return nil
+		}
+		rowsSeen++
+		for _, f := range rec.Fields {
+			for _, hit := range eng.Scan(f.Value) {
+				ruleHits[hit.RuleID]++
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("StreamDatabase(oracle) failed: %v", err)
+	}
+	if rowsSeen != 2 {
+		t.Fatalf("expected 2 oracle rows, got %d", rowsSeen)
+	}
+	for _, want := range []string{"PII001", "PII002", "PII003", "PII004", "PII005"} {
+		if ruleHits[want] == 0 {
+			t.Errorf("expected rule %s hit from live Oracle table, got %+v", want, ruleHits)
+		}
+	}
+
+	var exportCols []string
+	exportRows := 0
+	chosen, err := StreamDatabaseExport(ctx, uri, "PIISM_CI_CUSTOMERS", 0, "head", func(cols []string) error {
+		exportCols = cols
+		return nil
+	}, func(rec reader.Record) error {
+		exportRows++
+		return nil
+	})
+	if err != nil || chosen != "PIISM_CI_CUSTOMERS" || len(exportCols) != 3 || exportRows != 2 {
+		t.Fatalf("StreamDatabaseExport(oracle head) failed: chosen=%q cols=%v rows=%d err=%v", chosen, exportCols, exportRows, err)
+	}
+	spreadRows := 0
+	_, err = StreamDatabaseExport(ctx, uri, "PIISM_CI_CUSTOMERS", 10, "spread", nil, func(rec reader.Record) error {
+		spreadRows++
+		return nil
+	})
+	if err != nil || spreadRows < 1 || spreadRows > 2 {
+		t.Fatalf("StreamDatabaseExport(oracle spread) failed: rows=%d err=%v", spreadRows, err)
+	}
+	t.Logf("Live Oracle 23ai Free integration PASS: rule hits=%+v, exported=%d rows (spread=%d, cols=%v)", ruleHits, exportRows, spreadRows, exportCols)
+}
+
 // TestIntegrationRealS3Parquet runs against a live S3-compatible server (e.g., RustFS)
 // when PIISM_TEST_S3_URI is set.
 func TestIntegrationRealS3Parquet(t *testing.T) {

@@ -55,10 +55,10 @@ func IsLikelyKYCColumn(col string) bool {
 	}
 	parent := ""
 	leaf := full
-	if idx := strings.LastIndex(full, "."); idx >= 0 {
+	if idx := strings.LastIndexAny(full, ".!"); idx >= 0 {
 		parent = full[:idx]
 		leaf = full[idx+1:]
-		if pIdx := strings.LastIndex(parent, "."); pIdx >= 0 {
+		if pIdx := strings.LastIndexAny(parent, ".!"); pIdx >= 0 {
 			parent = parent[pIdx+1:]
 		}
 		// Strip array index brackets like "items[0]" -> "items".
@@ -66,6 +66,7 @@ func IsLikelyKYCColumn(col string) bool {
 			parent = parent[:br]
 		}
 	}
+	leaf = strings.TrimPrefix(leaf, "@")
 	leaf = strings.ReplaceAll(leaf, "-", "_")
 	leaf = strings.ReplaceAll(leaf, " ", "_")
 	// Guard bare "name" / "address" under non-person parent entities (product.name, bank.name, branch.address).
@@ -98,13 +99,14 @@ func SuggestKYCColumns(observedCols []string) []string {
 		}
 		logical := normalizeParquetLogicalPath(clean)
 		leaf := logical
-		if idx := strings.LastIndex(logical, "."); idx >= 0 {
+		if idx := strings.LastIndexAny(logical, ".!"); idx >= 0 {
 			leaf = logical[idx+1:]
 		}
-		// Keep full qualified path when bare "name" or "address" is nested (e.g. "customer.name")
+		leaf = strings.TrimPrefix(leaf, "@")
+		// Keep full qualified path when bare "name" or "address" is nested (e.g. "customer.name" or "customers!name")
 		// so force_mask_columns doesn't over-broadly match unrelated columns.
 		suggestion := leaf
-		if (leaf == "name" || leaf == "address") && strings.Contains(logical, ".") {
+		if (leaf == "name" || leaf == "address") && strings.ContainsAny(logical, ".!") {
 			suggestion = logical
 		}
 		if !seen[suggestion] {

@@ -98,3 +98,64 @@ jobs:
           PIISM_TEST_AZURE_URI: az://devstoreaccount1/piism-ci/exports/bank_customers.parquet
           AZURE_BLOB_ENDPOINT_URL: http://127.0.0.1:10000/devstoreaccount1
         run: go test -v -run TestIntegration ./internal/source
+
+  integration-mssql-and-oracle:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+
+      - name: Start pinned SQL Server 2022 and Oracle 23ai Free containers
+        run: |
+          docker run -d --name mssql-ci -p 1433:1433 \
+            -e ACCEPT_EULA=Y \
+            -e MSSQL_SA_PASSWORD='PiismCI_StrongPass!2026' \
+            -e MSSQL_PID=Express \
+            mcr.microsoft.com/mssql/server:2022-CU16-ubuntu-22.04
+
+          docker run -d --name oracle-ci -p 1521:1521 \
+            -e ORACLE_PASSWORD='PiismCI_StrongPass2026' \
+            -e APP_USER='piism_user' \
+            -e APP_USER_PASSWORD='PiismCI_UserPass2026' \
+            gvenzl/oracle-free:23.6-slim-faststart
+
+          echo "Waiting for SQL Server 2022..."
+          mssql_ready=0
+          for i in $(seq 1 60); do
+            if docker exec mssql-ci /opt/mssql-tools18/bin/sqlcmd -S 127.0.0.1 -U sa -P 'PiismCI_StrongPass!2026' -C -Q "SELECT 1" >/dev/null 2>&1; then
+              echo "SQL Server 2022 ready"
+              mssql_ready=1
+              break
+            fi
+            sleep 2
+          done
+          if [ "$mssql_ready" -ne 1 ]; then
+            echo "SQL Server 2022 failed to become ready:" >&2
+            docker logs mssql-ci >&2 || true
+            exit 1
+          fi
+
+          echo "Waiting for Oracle 23ai Free..."
+          oracle_ready=0
+          for i in $(seq 1 90); do
+            if docker exec oracle-ci healthcheck.sh >/dev/null 2>&1; then
+              echo "Oracle 23ai Free ready"
+              oracle_ready=1
+              break
+            fi
+            sleep 2
+          done
+          if [ "$oracle_ready" -ne 1 ]; then
+            echo "Oracle 23ai Free failed to become ready:" >&2
+            docker logs oracle-ci >&2 || true
+            exit 1
+          fi
+
+      - name: Run live SQL Server 2022 & Oracle 23ai Free integration tests
+        env:
+          PIISM_TEST_MSSQL_URI: "sqlserver://sa:PiismCI_StrongPass%212026@127.0.0.1:1433?database=master&encrypt=disable"
+          PIISM_TEST_ORACLE_URI: "oracle://piism_user:PiismCI_UserPass2026@127.0.0.1:1521/FREEPDB1"
+        run: go test -v -run "TestIntegrationRealSQLServer|TestIntegrationRealOracle" ./internal/source

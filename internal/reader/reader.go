@@ -34,10 +34,14 @@ type Stream interface {
 	Next() (Record, error)
 }
 
-// DetectFormat determines the input format ("csv", "jsonl", "text") from an explicit flag or file extension.
+// DetectFormat determines the input format ("csv", "tsv", "jsonl", "json", "parquet", "xlsx", "xml", "text")
+// from an explicit flag or file extension.
 func DetectFormat(explicit string, filename string) string {
 	f := strings.ToLower(strings.TrimSpace(explicit))
 	if f != "" && f != "auto" {
+		if f == "excel" {
+			return "xlsx"
+		}
 		return f
 	}
 	switch strings.ToLower(filepath.Ext(filename)) {
@@ -45,10 +49,18 @@ func DetectFormat(explicit string, filename string) string {
 		return "csv"
 	case ".tsv":
 		return "tsv"
-	case ".jsonl", ".ndjson", ".json":
+	case ".jsonl", ".ndjson":
 		return "jsonl"
+	case ".json":
+		return "json"
 	case ".parquet", ".pq":
 		return "parquet"
+	case ".xlsx", ".xlsm", ".xltx", ".xltm":
+		return "xlsx"
+	case ".xls":
+		return "xls"
+	case ".xml":
+		return "xml"
 	default:
 		return "text"
 	}
@@ -64,10 +76,18 @@ func OpenStream(r io.Reader, format string, filename string) (Stream, error) {
 		return newDelimitedStream(r, '\t')
 	case "jsonl":
 		return newJSONLStream(r), nil
+	case "json":
+		return newJSONDocStream(r), nil
+	case "xml":
+		return newXMLStream(r), nil
+	case "xlsx":
+		return OpenExcelReader(r)
+	case "xls":
+		return nil, fmt.Errorf("legacy binary Excel (.xls) is not supported; save/convert as .xlsx or .csv")
 	case "text", "log":
 		return newTextStream(r), nil
 	default:
-		return nil, fmt.Errorf("unsupported format %q (use auto, csv, tsv, jsonl, or text)", resolved)
+		return nil, fmt.Errorf("unsupported format %q (use auto, csv, tsv, json, jsonl, parquet, xlsx, xml, or text)", resolved)
 	}
 }
 

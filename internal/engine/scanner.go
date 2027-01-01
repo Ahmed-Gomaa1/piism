@@ -554,6 +554,9 @@ func scanStream(r io.Reader, reportLabel string, formatHint string, eng *detecto
 	if err != nil {
 		return streamScanResult{err: err}
 	}
+	if cl, ok := stream.(io.Closer); ok {
+		defer cl.Close()
+	}
 	return scanRecordStream(stream, reportLabel, eng, opts)
 }
 

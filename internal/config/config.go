@@ -282,11 +282,12 @@ func wildcardMatch(pattern, s string) bool {
 func matchColumnList(col string, patterns []string) bool {
 	lowCol := strings.ToLower(strings.TrimSpace(col))
 	logicalCol := normalizeParquetLogicalPath(lowCol)
-	// Also test the leaf segment of nested paths (e.g., "customer.full_name" -> "full_name").
+	// Also test the leaf segment of nested paths (e.g., "customer.full_name", "Customers!customer_name", "Node.@email").
 	leaf := logicalCol
-	if idx := strings.LastIndex(logicalCol, "."); idx >= 0 {
+	if idx := strings.LastIndexAny(logicalCol, ".!"); idx >= 0 {
 		leaf = logicalCol[idx+1:]
 	}
+	leaf = strings.TrimPrefix(leaf, "@")
 	for _, pat := range patterns {
 		lowPat := strings.ToLower(strings.TrimSpace(pat))
 		if lowPat == "" {
