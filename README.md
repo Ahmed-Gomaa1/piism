@@ -25,6 +25,30 @@ docker build -t piism .
 docker run --rm --network=none -v "$PWD:/data:ro" piism scan /data/examples
 ```
 
+## Now Scanning
+
+![Now Scanning](docs/assets/now-scanning.svg)
+
+## Architecture Overview
+
+![piism Architecture Overview](docs/assets/architecture-clean.svg)
+
+<details>
+<summary>Package map (8 Go packages)</summary>
+
+| Package | Responsibility |
+| :--- | :--- |
+| `cmd/piism` | Subcommands (`scan`, `mask`, `init`, `rules`, `version`), flags, and exit codes (`0`/`1`/`2`) |
+| `internal/source` | Pure-Go AWS SigV4, GCS, Azure Blob, HTTP Range `io.ReaderAt` + `ETag`, and read-only PostgreSQL / SQL Server / Oracle streaming |
+| `internal/reader` | Streaming row readers (`CSV`/`TSV`, `JSON`/`JSONL`, `Excel .xlsx/.xlsm`, `XML`, `Text`, schema-aware `Parquet`) |
+| `internal/engine` | Bounded goroutine worker pool, `.gz` streaming, column header capture, deterministic report sorting |
+| `internal/detector` | 14 built-in rules, Arabic/Persian digit offset mapping, fuzz-verified `preCheck`, stack-allocated math validators |
+| `internal/masker` | Join-safe canonicalization, 128-bit HMAC & NIST FF1 FPE masking, Parquet 50K row-group & DB-to-file exporter |
+| `internal/config` | `piism.yaml` loader, `extra_card_bins`, custom regex compilation, English/Arabic KYC column-name heuristics |
+| `internal/report` | SARIF 2.1.0 and XSS-escaped HTML/Markdown report generators |
+
+</details>
+
 ## Usage
 
 ### Scan files, cloud storage, or SQL databases
