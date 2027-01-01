@@ -4,13 +4,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/url"
 	"strings"
 
 	"github.com/Ahmed-Gomaa1/piism/internal/detector"
 	"github.com/Ahmed-Gomaa1/piism/internal/engine"
 )
 
-// SARIF 2.1.0 minimal schema structs compatible with GitHub Code Scanning (`upload-sarif@v3`).
+// SARIF 2.1.0 minimal schema structs compatible with GitHub Code Scanning (`upload-sarif@v4`).
 
 type sarifLog struct {
 	Version string     `json:"version"`
@@ -102,7 +103,7 @@ func WriteSARIF(w io.Writer, version string, rules []detector.Rule, rep engine.R
 			Locations: []sarifLocation{
 				{
 					PhysicalLocation: sarifPhysicalLocation{
-						ArtifactLocation: sarifArtifactLocation{URI: strings.ReplaceAll(m.File, "\\", "/")},
+						ArtifactLocation: sarifArtifactLocation{URI: formatSARIFURI(m.File)},
 						Region:           sarifRegion{StartLine: line},
 					},
 				},
@@ -131,4 +132,37 @@ func WriteSARIF(w io.Writer, version string, rules []detector.Rule, rep engine.R
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	return enc.Encode(logDoc)
+}
+
+// formatSARIFURI converts local file paths, Windows paths, and stdin labels into valid RFC 3986
+// SARIF 2.1.0 artifactLocation URIs (percent-encoding spaces/non-ASCII, stripping leading ./).
+func formatSARIFURI(raw string) string {
+	if raw == "<stdin>" {
+		return "stdin"
+	}
+	// Preserve already-formed remote scheme URIs (s3://, gs://, az://, http(s)://).
+	if strings.Contains(raw, "://") {
+		return raw
+	}
+	norm := strings.ReplaceAll(raw, "\\", "/")
+	for strings.HasPrefix(norm, "./") {
+		norm = strings.TrimPrefix(norm, "./")
+	}
+	isWinDrive := len(norm) >= 3 &&
+		((norm[0] >= 'A' && norm[0] <= 'Z') || (norm[0] >= 'a' && norm[0] <= 'z')) &&
+		norm[1] == ':' && norm[2] == '/'
+	parts := strings.Split(norm, "/")
+	for i, seg := range parts {
+		if isWinDrive && i == 0 {
+			continue // Preserve "C:" drive designator intact
+		}
+		if seg != "" {
+			parts[i] = url.PathEscape(seg)
+		}
+	}
+	encoded := strings.Join(parts, "/")
+	if isWinDrive {
+		return "file:///" + encoded
+	}
+	return encoded
 }

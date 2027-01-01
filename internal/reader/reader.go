@@ -80,6 +80,8 @@ func OpenStream(r io.Reader, format string, filename string) (Stream, error) {
 		return newJSONDocStream(r), nil
 	case "xml":
 		return newXMLStream(r), nil
+	case "parquet":
+		return nil, fmt.Errorf("parquet scanning requires a local file path or remote URI (not stdin)")
 	case "xlsx":
 		return OpenExcelReader(r)
 	case "xls":

@@ -124,8 +124,13 @@ func WriteComplianceMarkdown(w io.Writer, version string, rep engine.Report, obs
 		b.WriteString("| Source | Column | Rule | Category | Hits | Regulatory Scope | Recommended Action |\n")
 		b.WriteString("| :--- | :--- | :--- | :--- | ---: | :--- | :--- |\n")
 		for _, r := range inv {
-			fmt.Fprintf(&b, "| `%s` | `%s` | `%s` (%s) | `%s` | %d | %s | %s |\n",
-				escapeMD(r.Source), escapeMD(r.Column), r.RuleID, r.RuleName, r.Category, r.HitCount, r.Regulation, r.Recommendation)
+			fmt.Fprintf(&b, "| %s | %s | %s (%s) | %s | %d | %s | %s |\n",
+				mdInlineCode(r.Source, true),
+				mdInlineCode(r.Column, true),
+				mdInlineCode(r.RuleID, true),
+				sanitizeMDText(r.RuleName, true),
+				mdInlineCode(string(r.Category), true),
+				r.HitCount, r.Regulation, r.Recommendation)
 		}
 		b.WriteString("\n")
 	}
@@ -136,7 +141,7 @@ func WriteComplianceMarkdown(w io.Writer, version string, rep engine.Report, obs
 	} else {
 		b.WriteString("The following columns matched English/Arabic KYC naming heuristics and should be added to `force_mask_columns` (or masked via `--auto-kyc`):\n\n")
 		for _, col := range kycSuggestions {
-			fmt.Fprintf(&b, "- `%s`\n", col)
+			fmt.Fprintf(&b, "- %s\n", mdInlineCode(col, false))
 		}
 		b.WriteString("\n")
 	}
@@ -149,8 +154,34 @@ func WriteComplianceMarkdown(w io.Writer, version string, rep engine.Report, obs
 	return err
 }
 
-func escapeMD(s string) string {
-	return strings.ReplaceAll(s, "|", "\\|")
+func sanitizeMDText(s string, inTable bool) string {
+	s = strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ").Replace(s)
+	if inTable {
+		s = strings.ReplaceAll(s, "|", "\\|")
+	}
+	return s
+}
+
+// mdInlineCode wraps untrusted text in a CommonMark/GFM inline code span with a fence
+// strictly longer than any backtick run inside s, preventing Markdown/table/HTML injection.
+func mdInlineCode(s string, inTable bool) string {
+	clean := sanitizeMDText(s, inTable)
+	maxRun, cur := 0, 0
+	for i := 0; i < len(clean); i++ {
+		if clean[i] == '`' {
+			cur++
+			if cur > maxRun {
+				maxRun = cur
+			}
+		} else {
+			cur = 0
+		}
+	}
+	fence := strings.Repeat("`", maxRun+1)
+	if strings.HasPrefix(clean, "`") || strings.HasSuffix(clean, "`") || strings.HasPrefix(clean, " ") || strings.HasSuffix(clean, " ") {
+		return fence + " " + clean + " " + fence
+	}
+	return fence + clean + fence
 }
 
 const complianceHTMLTemplate = `<!DOCTYPE html>

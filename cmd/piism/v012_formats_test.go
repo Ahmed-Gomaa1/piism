@@ -177,4 +177,61 @@ func TestV012ExcelXMLAndPrettyJSONScanAndMask(t *testing.T) {
 	if code := runScan([]string{jsonOut}, strings.NewReader(""), &out, &errBuf); code != 0 {
 		t.Fatalf("expected 0 leaks on masked .json, got code=%d", code)
 	}
+
+	// 4. Final lockdown security & packaging regression checks:
+	// a) Unsupported/typoed URIs MUST NEVER leak plaintext passwords or signatures to stderr.
+	for _, cmd := range [][]string{
+		{"scan", "postgress://admin:LeakMe99@db.prod:5432/core"},
+		{"mask", "-o", filepath.Join(tmp, "x.csv"), "https://u:LeakMe99@example.com/a.csv?X-Amz-Signature=SIGSECRET"},
+		{"init", "--from-scan", "mysql://admin:LeakMe99@db.prod:3306/app", "-o", filepath.Join(tmp, "m.yaml")},
+	} {
+		out.Reset()
+		errBuf.Reset()
+		var code int
+		switch cmd[0] {
+		case "scan":
+			code = runScan(cmd[1:], strings.NewReader(""), &out, &errBuf)
+		case "mask":
+			code = runMask(cmd[1:], strings.NewReader(""), &out, &errBuf)
+		case "init":
+			code = runInit(cmd[1:], &out, &errBuf)
+		}
+		if code != 2 {
+			t.Errorf("expected exit 2 on unsupported URI %v, got %d", cmd, code)
+		}
+		if strings.Contains(errBuf.String(), "LeakMe99") || strings.Contains(errBuf.String(), "SIGSECRET") {
+			t.Errorf("credential leaked to stderr on %v: %s", cmd, errBuf.String())
+		}
+	}
+
+	// b) Unquoted YAML injection in `init --from-scan` (header containing ':') MUST produce valid parseable YAML.
+	colonCSV := filepath.Join(tmp, "colon_hdr.csv")
+	_ = os.WriteFile(colonCSV, []byte("id,\"vip: customer_name\",email\n1,Ahmed,ahmed@nbk.com\n"), 0o644)
+	genYAML := filepath.Join(tmp, "gen_colon.yaml")
+	out.Reset()
+	errBuf.Reset()
+	if code := runInit([]string{"--from-scan", colonCSV, "-o", genYAML}, &out, &errBuf); code != 0 {
+		t.Fatalf("init --from-scan on colon header failed: code=%d err=%s", code, errBuf.String())
+	}
+	if code := runScan([]string{"--config", genYAML, colonCSV}, strings.NewReader(""), &out, &errBuf); code != 1 {
+		t.Fatalf("generated piism.yaml with colon header failed to parse: code=%d err=%s", code, errBuf.String())
+	}
+
+	// c) Markdown report escapes backticks, pipes, and newlines cleanly; SARIF encodes <stdin> -> "stdin".
+	mdInjectCSV := filepath.Join(tmp, "md_inject.csv")
+	_ = os.WriteFile(mdInjectCSV, []byte("\"bad`col|x\n_customer_name\",email\nAhmed,ahmed@nbk.com\n"), 0o644)
+	out.Reset()
+	errBuf.Reset()
+	_ = runScan([]string{"--report-md", "-", mdInjectCSV}, strings.NewReader(""), &out, &errBuf)
+	if !strings.Contains(out.String(), "``") {
+		t.Errorf("expected dynamic double-backtick fence for backtick header in Markdown report:\n%s", out.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := runScan([]string{"--sarif", "-"}, strings.NewReader("ahmed@nbk.com\n"), &out, &errBuf); code != 1 {
+		t.Fatalf("expected exit 1 on stdin SARIF scan, got %d", code)
+	}
+	if strings.Contains(out.String(), `"<stdin>"`) || !strings.Contains(out.String(), `"stdin"`) {
+		t.Errorf("expected RFC 3986 valid 'stdin' URI in SARIF output, got:\n%s", out.String())
+	}
 }

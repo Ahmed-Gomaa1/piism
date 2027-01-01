@@ -96,10 +96,10 @@ func runInit(args []string, stdout io.Writer, stderr io.Writer) int {
 	fsFlags.SetOutput(stderr)
 	outPath := fsFlags.String("o", "piism.yaml", "Target path for generated config")
 	force := fsFlags.Bool("force", false, "Overwrite existing file")
-	fromScan := fsFlags.String("from-scan", "", "Scan a file, folder, cloud URI, or Postgres URI to auto-suggest piism.yaml")
+	fromScan := fsFlags.String("from-scan", "", "Scan a file, folder, cloud URI, or SQL DB URI (postgres://, sqlserver://, oracle://) to auto-suggest piism.yaml")
 	sampleLimit := fsFlags.Int("sample", 500, "Max rows per source when using --from-scan")
 	sampleMode := fsFlags.String("sample-mode", "head", "Sampling strategy for --sample: head (first N rows) or spread (multi-row-group / reservoir / TABLESAMPLE)")
-	tableFlag := fsFlags.String("table", "", "Optional comma-separated tables when --from-scan points to a Postgres URI")
+	tableFlag := fsFlags.String("table", "", "Optional comma-separated tables when --from-scan points to a SQL DB URI")
 	if err := fsFlags.Parse(args); err != nil {
 		return 2
 	}
@@ -201,7 +201,7 @@ func runScan(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer)
 	workers := fsFlags.Int("workers", 0, "Number of concurrent worker goroutines (0 = NumCPU)")
 	sampleLimit := fsFlags.Int("sample", 0, "Scan at most N rows per file/table (0 = scan all)")
 	sampleMode := fsFlags.String("sample-mode", "head", "Sampling strategy for --sample: head (first N rows) or spread (multi-row-group / reservoir / TABLESAMPLE)")
-	tableFlag := fsFlags.String("table", "", "Comma-separated table names for Postgres URIs (default: auto-discover)")
+	tableFlag := fsFlags.String("table", "", "Comma-separated table names for SQL DB URIs (default: auto-discover)")
 	onlyFlag := fsFlags.String("only", "", "Comma-separated rule IDs to run (e.g. PII001,PII002)")
 	excludeFlag := fsFlags.String("exclude", "", "Comma-separated rule IDs to skip (e.g. PII014)")
 	showValues := fsFlags.Bool("show-values", false, "Show raw unmasked values (WARNING: unsafe for CI logs)")
@@ -528,8 +528,14 @@ func runMask(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer)
 		return 0
 	}
 
+	// Reject unsupported remote URIs (s3://, http(s)://, mysql://, etc.) without leaking credentials to stderr.
+	if strings.Contains(inputTarget, "://") {
+		fmt.Fprintf(stderr, "Error: unsupported URI %q for mask (use a local file, '-', or postgres://, sqlserver://, oracle://)\n", source.SanitizeURI(inputTarget))
+		return 2
+	}
+
 	// Parquet requires io.ReaderAt to read metadata footer before streaming row groups.
-	if resolvedFormat == "parquet" {
+	if resolvedFormat == "parquet" && !strings.HasSuffix(strings.ToLower(inputTarget), ".gz") {
 		if wantGzipOut {
 			fmt.Fprintln(stderr, "Error: parquet output is already Snappy-compressed; use a .parquet output path instead of .parquet.gz.")
 			return 2
@@ -617,6 +623,10 @@ func runMask(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer)
 	var stats masker.Stats
 	switch resolvedFormat {
 	case "parquet":
+		if wantGzipOut {
+			fmt.Fprintln(stderr, "Error: parquet output is already Snappy-compressed; use a .parquet output path instead of .parquet.gz.")
+			return 2
+		}
 		data, readErr := io.ReadAll(inReader)
 		if readErr != nil {
 			fmt.Fprintf(stderr, "Error reading gzipped parquet %s: %v\n", inputTarget, readErr)

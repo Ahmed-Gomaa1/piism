@@ -104,6 +104,9 @@ func SafePreview(val string) string {
 func CollectFiles(targets []string) ([]string, error) {
 	var files []string
 	for _, target := range targets {
+		if strings.Contains(target, "://") {
+			return nil, fmt.Errorf("unsupported URI %q (supported: s3://, gs://, az://, http(s)://, postgres://, sqlserver://, oracle://)", source.SanitizeURI(target))
+		}
 		info, err := os.Stat(target)
 		if err != nil {
 			return nil, fmt.Errorf("accessing %s: %w", target, err)
@@ -123,7 +126,8 @@ func CollectFiles(targets []string) ([]string, error) {
 				return nil
 			}
 			ext := strings.ToLower(filepath.Ext(d.Name()))
-			if ext == ".exe" || ext == ".bin" || ext == ".png" || ext == ".jpg" || ext == ".pdf" || ext == ".zip" {
+			if ext == ".exe" || ext == ".bin" || ext == ".png" || ext == ".jpg" || ext == ".jpeg" ||
+				ext == ".gif" || ext == ".webp" || ext == ".pdf" || ext == ".zip" || ext == ".xls" {
 				return nil
 			}
 			files = append(files, p)
@@ -485,7 +489,7 @@ type streamScanResult struct {
 }
 
 func scanSingleFile(path string, eng *detector.Engine, opts Options) streamScanResult {
-	if reader.DetectFormat(opts.Format, path) == "parquet" {
+	if !strings.HasSuffix(strings.ToLower(path), ".gz") && reader.DetectFormat(opts.Format, path) == "parquet" {
 		var (
 			ps  reader.Stream
 			cl  io.Closer

@@ -79,6 +79,10 @@ func (m *Masker) MaskExcel(r io.Reader, w io.Writer) (Stats, error) {
 		}
 	}
 
+	// Clear cached formula values (<v>) so formulas referencing masked cells cannot leak stale raw PII;
+	// Excel recalculates fresh values automatically when the workbook is opened.
+	_ = f.UpdateLinkedValue()
+
 	if _, err := f.WriteTo(w); err != nil {
 		return stats, fmt.Errorf("writing masked excel workbook: %w", err)
 	}

@@ -131,12 +131,19 @@ type ScanPolicyHint struct {
 
 // GenerateYAMLFromScan builds a ready-to-edit piism.yaml tailored to what a scan actually discovered.
 func GenerateYAMLFromScan(h ScanPolicyHint) string {
+	cleanLine := func(s string) string {
+		return strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ").Replace(s)
+	}
 	var b strings.Builder
 	b.WriteString("# piism.yaml — Generated automatically by `piism init --from-scan`\n")
 	fmt.Fprintf(&b, "# Source: %s (%d source(s), %d row(s), %d finding(s))\n",
-		h.TargetLabel, h.SourcesScanned, h.RowsScanned, h.TotalMatches)
+		cleanLine(h.TargetLabel), h.SourcesScanned, h.RowsScanned, h.TotalMatches)
 	if len(h.SamplePIIColumns) > 0 {
-		fmt.Fprintf(&b, "# Columns with detected structured PII/secrets: %s\n", strings.Join(h.SamplePIIColumns, ", "))
+		cleanCols := make([]string, len(h.SamplePIIColumns))
+		for i, c := range h.SamplePIIColumns {
+			cleanCols[i] = cleanLine(c)
+		}
+		fmt.Fprintf(&b, "# Columns with detected structured PII/secrets: %s\n", strings.Join(cleanCols, ", "))
 	}
 	b.WriteString("\nexclude_rules: []\n\n")
 
@@ -158,7 +165,7 @@ func GenerateYAMLFromScan(h ScanPolicyHint) string {
 	} else {
 		b.WriteString("force_mask_columns:\n")
 		for _, col := range h.SuggestedKYCCols {
-			fmt.Fprintf(&b, "  - %s\n", col)
+			fmt.Fprintf(&b, "  - %q\n", cleanLine(col))
 		}
 	}
 

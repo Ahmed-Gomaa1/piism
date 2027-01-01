@@ -1,9 +1,9 @@
 - id: piism-scan
   name: piism PII & secret scan (data files)
-  description: Scan staged Parquet, CSV, TSV, JSONL, log, and .gz data files for leaked PII and secrets before commit.
+  description: Scan staged Parquet, Excel (.xlsx/.xlsm), XML, CSV, TSV, JSON, JSONL, log, and .gz files for leaked PII and secrets before commit.
   entry: piism scan
   language: golang
-  files: '\.(csv|tsv|jsonl|ndjson|parquet|pq|log|gz)$'
+  files: '(?i)\.(csv|tsv|json|jsonl|ndjson|parquet|pq|xlsx|xlsm|xltx|xltm|xml|log|gz)$'
   pass_filenames: true
 
 - id: piism-scan-all
@@ -12,5 +12,5 @@
   entry: piism scan
   language: golang
   types: [file]
-  exclude: '\.(png|jpe?g|gif|webp|svg|ico|pdf|zip|exe|bin|woff2?|ttf)$'
+  exclude: '(?i)\.(png|jpe?g|gif|webp|svg|ico|pdf|zip|exe|bin|woff2?|ttf)$'
   pass_filenames: true

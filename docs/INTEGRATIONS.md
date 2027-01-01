@@ -29,7 +29,7 @@ jobs:
           # sample: "5000"
           # exclude: PII014
 
-      - uses: github/codeql-action/upload-sarif@v3
+      - uses: github/codeql-action/upload-sarif@v4
         if: always()
         with:
           sarif_file: piism.sarif
@@ -39,7 +39,7 @@ jobs:
 
 ## 2. Git `pre-commit` Hook
 
-Block CSV, TSV, JSONL, Parquet, `.gz`, and log files containing PII or credentials before they ever enter a `git commit`.
+Block CSV, TSV, JSON, JSONL, Parquet, Excel (`.xlsx`/`.xlsm`), XML, `.gz`, and log files containing PII or credentials before they ever enter a `git commit`.
 
 Add to `.pre-commit-config.yaml` (requires Go 1.26+ locally; `pre-commit` builds and caches `piism` automatically):
 
