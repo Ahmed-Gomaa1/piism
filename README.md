@@ -11,7 +11,7 @@
 
 ![piism terminal demo](docs/assets/demo-hd.gif)
 
-Try it locally against the bundled sample fixtures (`examples/`), or grab a prebuilt Linux/macOS/Windows binary from [Releases](https://github.com/Ahmed-Gomaa1/piism/releases):
+Install with Go or grab a prebuilt Linux/macOS/Windows binary from [Releases](https://github.com/Ahmed-Gomaa1/piism/releases):
 
 ```bash
 go install github.com/Ahmed-Gomaa1/piism/cmd/piism@latest
@@ -25,59 +25,35 @@ docker build -t piism .
 docker run --rm --network=none -v "$PWD:/data:ro" piism scan /data/examples
 ```
 
-## Now Scanning
-
-![Now Scanning](docs/assets/now-scanning.svg)
-
-## Architecture Overview
-
-![piism Architecture Overview](docs/assets/architecture-clean.svg)
-
-<details>
-<summary>Package map (8 Go packages)</summary>
-
-| Package | Responsibility |
-| :--- | :--- |
-| `cmd/piism` | Subcommands (`scan`, `mask`, `init`, `rules`, `version`), flags, and exit codes (`0`/`1`/`2`) |
-| `internal/source` | Pure-Go AWS SigV4, GCS, Azure Blob, HTTP Range `io.ReaderAt` + `ETag`, and read-only PostgreSQL / SQL Server / Oracle streaming |
-| `internal/reader` | Streaming row readers (`CSV`/`TSV`, `JSON`/`JSONL`, `Excel .xlsx/.xlsm`, `XML`, `Text`, schema-aware `Parquet`) |
-| `internal/engine` | Bounded goroutine worker pool, `.gz` streaming, column header capture, deterministic report sorting |
-| `internal/detector` | 14 built-in rules, Arabic/Persian digit offset mapping, fuzz-verified `preCheck`, stack-allocated math validators |
-| `internal/masker` | Join-safe canonicalization, 128-bit HMAC pseudonymization, schema-preserving Parquet 50K row-group writer |
-| `internal/config` | `piism.yaml` loader, custom regex compilation, English/Arabic KYC column-name heuristics |
-| `internal/report` | SARIF 2.1.0 and XSS-escaped HTML/Markdown report generators |
-
-</details>
-
 ## Usage
 
-### Scan files, cloud storage, or SQL databases (PostgreSQL / SQL Server / Oracle)
+### Scan files, cloud storage, or SQL databases
 
 ```bash
-# Local files, folders, Parquet, Excel (.xlsx), XML (ISO 20022), JSON/JSONL, .gz archives, or stdin (exits 1 on leak)
+# Local files, folders, Parquet, Excel (.xlsx), XML (ISO 20022), JSON/JSONL, .gz, or stdin (exits 1 on leak)
 piism scan examples/
 piism scan --sample 1000 --sample-mode spread data/customers.parquet
 piism scan reports/pacs008.xml exports/kyc_sheet.xlsx
 
-# Export JSON, SARIF 2.1.0, or offline Markdown / HTML audit reports
+# JSON, SARIF 2.1.0, or offline Markdown / HTML audit reports
 piism scan --sarif ./data > piism.sarif
 piism scan --report-md audit.md --report-html audit.html ./data
 
-# Sample cloud storage (HTTP Range reads for uncompressed Parquet) or full/sampled read-only SQL databases
+# Cloud storage (HTTP 206 Range reads for uncompressed Parquet) or read-only SQL databases
 piism scan --sample 500 --sample-mode spread s3://my-bucket/staging/users.parquet
 piism scan --table public.customers postgres://ro_user:pass@host:5432/db
 piism scan --sample 500 --sample-mode spread --table dbo.customers "sqlserver://ro_user:pass@host:1433?database=core"
 piism scan --table HR.EMPLOYEES oracle://ro_user:pass@host:1521/ORCLPDB1
 ```
 
-### Pseudonymize data (`mask`)
+### Mask files or export masked data from SQL databases (`mask`)
 
-HMAC keys are read from environment variables only (`PIISM_KEY` by default; `PIISM_SALT` and `--salt-env` remain supported as aliases). Inline key flags are intentionally omitted so secrets stay out of shell history and process listings.
+Keys are read from environment variables only (`PIISM_KEY` by default; `PIISM_SALT` supported as an alias).
 
 ```bash
 export PIISM_KEY="your-staging-secret-key"
 
-# Mask Parquet, Excel (.xlsx), XML (ISO 20022), or JSON while preserving schemas, formulas, and namespaces
+# Join-safe 128-bit HMAC-SHA256 (preserves Parquet schemas, Excel formulas, XML namespaces)
 piism mask --mode hmac -o safe.parquet data/customers.parquet
 piism mask --mode hmac --auto-kyc -o safe_kyc.xlsx exports/kyc_sheet.xlsx
 piism mask --mode hmac -o safe_pacs008.xml reports/pacs008.xml
@@ -85,57 +61,36 @@ piism mask --mode hmac -o safe_pacs008.xml reports/pacs008.xml
 # Format-preserving NIST SP 800-38G FF1 encryption for fixed-width numeric columns (e.g. CHAR(14) National IDs)
 piism mask --mode fpe -o safe_fpe.csv data/customers.csv
 
-# Read-only masked export directly from PostgreSQL, SQL Server, or Oracle into Parquet/CSV/JSONL (never writes to DB)
+# Read-only masked export from PostgreSQL, SQL Server, or Oracle into Parquet/CSV/JSONL (never writes to DB)
 piism mask --mode hmac --table dbo.customers -o safe_customers.parquet "sqlserver://ro_user:pass@host:1433?database=core"
 piism mask --mode fpe  --table HR.EMPLOYEES  -o safe_employees.csv     oracle://ro_user:pass@host:1521/ORCLPDB1
 
-# Also force-mask columns matching common English/Arabic KYC headers (customer_name, street_address, اسم_العميل, ...)
-piism mask --mode hmac --auto-kyc -o safe.csv data/customers.csv
-
 # Non-deterministic modes (no secret key required)
-piism mask --mode redact -o redacted.log app.log
-piism mask --mode partial -o partial.log app.log
+piism mask --mode redact  -o redacted.log app.log
+piism mask --mode partial -o partial.log  app.log
 ```
 
-### Generate a policy (`init`) and list rules (`rules`)
+### Policy scaffolding (`init`) and rules (`rules`)
 
 ```bash
-# Starter piism.yaml
-piism init
-
-# Inspect a dataset and generate piism.yaml with detected categories and suggested KYC force_mask_columns
-piism init --from-scan data/customers.parquet -o piism.yaml
-
-# List active built-in and custom rules
-piism rules
+piism init                                          # Starter piism.yaml
+piism init --from-scan data/customers.parquet       # Auto-suggest policy & KYC columns from a scan
+piism rules                                         # List built-in + custom rules
 ```
-
-## Token format and key rotation
-
-Tokens are 36 to 47 characters long (`NID_<32hex>` = 36, `CARD_`/`IBAN_` = 37, `PHONE_` = 38, `u_<32hex>@anon.invalid` = 47). Widen fixed-width downstream columns (`CHAR(14)`, `VARCHAR(20)`) to at least `VARCHAR(64)` before loading masked data.
-
-> Upgrading from `v0.5.0`: `v0.6.0+` switched from 40/48-bit tokens to 128-bit tokens and unified phone/force-mask canonicalization. Datasets masked with `v0.5.0` will not join with `v0.6.0+`. Rotating `PIISM_KEY` intentionally produces new digests, so joined tables must be re-masked together under the new key.
 
 ## Configuration (`piism.yaml`)
 
-`piism` auto-loads `piism.yaml` or `.piism.yaml` from the working directory (or via `--config`):
+Auto-loaded from `piism.yaml` or `.piism.yaml` in the working directory (or via `--config`):
 
 ```yaml
 exclude_rules: []
-fail_on_categories: [FINANCIAL, SECRET]   # exit 1 only on these categories
-auto_force_kyc_columns: true              # column-name heuristic for EN/AR name/address/DOB columns
+fail_on_categories: [FINANCIAL, SECRET]
+auto_force_kyc_columns: true              # EN/AR column-header heuristic (customer_name, اسم_العميل, ...)
+extra_card_bins: ["507803", "627800"]     # Proprietary domestic BINs validated with Luhn
 
-ignore_columns:
-  - merchant_support_email
-  - "*_hash"
-
-ignore_patterns:
-  - "*@company.internal"
-
-force_mask_columns:
-  - customer_name
-  - buyer_name
-  - اسم_العميل
+ignore_columns: ["merchant_support_email", "*_hash"]
+ignore_patterns: ["*@company.internal"]
+force_mask_columns: ["customer_name", "buyer_name", "اسم_العميل"]
 
 custom_rules:
   - id: BANK001
@@ -158,7 +113,7 @@ custom_rules:
 
 | ID | Rule | Validation |
 | :--- | :--- | :--- |
-| `PII001` | Payment card PAN (ASCII, `٠-٩`, `۰-۹`) | ISO/IEC 7812 BIN/IIN (Visa, MC, Amex, Discover, UnionPay, JCB, Diners, Maestro, Egypt Meeza `5078`, Saudi Mada `9682`) + Luhn |
+| `PII001` | Payment card PAN (ASCII, `٠-٩`, `۰-۹`) | ISO/IEC 7812 BIN/IIN (Visa, MC, Amex, Discover, UnionPay, JCB, Diners, Maestro, Egypt Meeza `5078`, Saudi Mada `9682`, plus `extra_card_bins`) + Luhn |
 | `PII002` | IBAN | Country length check across 25 EU/UK/MENA countries + ISO 7064 MOD-97 |
 | `PII003` | Email address | Regex; skips RFC 2606 `.invalid` and `@example.com` for idempotent rescans |
 | `PII004` | Egyptian National ID (ASCII, `٠-٩`, `۰-۹`) | 14-digit century, real calendar DOB (not future), official governorate code |
@@ -175,32 +130,15 @@ custom_rules:
 
 </details>
 
-## GitHub Actions CI gate
-
-Drop `piism` into any pull request workflow (downloads the SHA-256 verified release binary, writes a Markdown summary to `$GITHUB_STEP_SUMMARY`, and optionally uploads SARIF 2.1.0 to GitHub Code Scanning):
+## CI & Integrations
 
 ```yaml
 - uses: Ahmed-Gomaa1/piism@v0.12.0
   with:
     path: ./data
-    sarif: piism.sarif
-
-- uses: github/codeql-action/upload-sarif@v3
-  if: always()
-  with:
-    sarif_file: piism.sarif
 ```
 
-See [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md) for Git `pre-commit` hooks (`.pre-commit-hooks.yaml`), DuckDB cross-table `JOIN` pipelines, and `dbt` staging recipes.
-
-## Performance
-
-Measured on `Intel Core i7-7820HQ @ 2.90 GHz` (synthetic banking datasets, all 14 built-in rules active):
-
-- **4-column datasets (`v0.7.0`, median of 3 runs):** `100K CSV` in `0.86s` (`115K rows/s`, `16.4 MB` peak RAM), `1M CSV` in `9.23s` (`108K rows/s`, `31.6 MB` peak RAM), `1M Parquet` scan in `10.61s` (`94K rows/s`, `39.1 MB` peak RAM), `1M Parquet` HMAC mask in `10.18s` (`98K rows/s`, `29.1 MB` peak RAM).
-- **6-column Snappy-compressed datasets (`v0.9.0`, 100% PII = 2M masked tokens):** `100K CSV` scan in `1.93s` (`51.9K rows/s`, `17.0 MB` peak RAM), `1M CSV` scan in `26.3s` (`38.0K rows/s`, `34.7 MB` peak RAM), `1M Parquet` Snappy HMAC mask in `33.7s` (`41.4 MB` peak RAM, `19.5 MB` Snappy output, `0.19s` PyArrow read).
-
-Full benchmark methodology, Go microbenchmark allocations (`B/op`), Parquet 50K row-group size/read measurements, HTTP Range/ETag tests, fuzz runs, and the 200-case synthetic baseline dataset are documented in [docs/BENCHMARKS.md](docs/BENCHMARKS.md) and [docs/eval/](docs/eval/).
+See [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md) for `pre-commit` hooks, SARIF uploads, DuckDB, and `dbt` recipes, and [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for throughput and memory benchmarks.
 
 ## Limitations
 
